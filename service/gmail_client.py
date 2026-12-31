@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from email import message_from_bytes
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from email.utils import formataddr
+from email.utils import formataddr, parseaddr
 
 from google.cloud import firestore as firestore_lib
 from google.oauth2.credentials import Credentials
@@ -132,7 +132,12 @@ def send_reply(service, original_msg, reply_text):
 
         # Build a proper MIME message with all required headers
         message = MIMEText(reply_text, "plain")
-        message["To"] = sender_email
+        # Re-build the To header from its parts. Copying the raw From value
+        # fails for display names with non-ASCII characters (e.g. "García"):
+        # the whole header, address included, gets RFC 2047-encoded and Gmail
+        # rejects it with "Invalid To header". formataddr encodes only the name.
+        to_name, to_addr = parseaddr(sender_email)
+        message["To"] = formataddr((to_name, to_addr)) if to_addr else sender_email
         message["From"] = formataddr(("Pathway Email Bot", "pathwayemailbot@gmail.com"))
         message["Subject"] = f"Re: {subject}" if not subject.startswith("Re:") else subject
 

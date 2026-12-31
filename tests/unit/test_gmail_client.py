@@ -170,6 +170,54 @@ class TestSendReply:
         assert parsed["References"] == "<abc123@mail.gmail.com>"
         assert parsed.get_payload() == "Hello world"
 
+    @patch("service.main.get_header")
+    def test_reply_to_accented_display_name_keeps_address_readable(self, mock_get_header):
+        """A non-ASCII display name must not swallow the address.
+
+        Regression: copying the raw From header ('José García <x@y>') into To
+        made Python RFC 2047-encode the whole value, address included, and
+        Gmail rejected the send with "Invalid To header".
+        """
+        from email import message_from_bytes
+        from email.header import decode_header, make_header
+        from email.utils import parseaddr
+
+        def header_side_effect(headers, name, default=""):
+            mapping = {
+                "Subject": "Test Subject",
+                "From": '"José García" <student@example.com>',
+                "Message-ID": "<abc123@mail.gmail.com>",
+            }
+            return mapping.get(name, default)
+
+        mock_get_header.side_effect = header_side_effect
+
+        captured_body = {}
+        mock_send = MagicMock()
+        mock_send.execute.return_value = {"id": "sent_123"}
+        service = MagicMock()
+
+        def capture_send(**kwargs):
+            captured_body.update(kwargs.get("body", {}))
+            return mock_send
+
+        service.users().messages().send.side_effect = capture_send
+
+        original = _make_original_msg()
+        for h in original["payload"]["headers"]:
+            if h["name"] == "From":
+                h["value"] = '"José García" <student@example.com>'
+
+        send_reply(service, original, "Hello")
+
+        raw_bytes = base64.urlsafe_b64decode(captured_body["raw"])
+        raw_to = message_from_bytes(raw_bytes)["To"]
+        # The address stays outside the encoded word, in plain ASCII.
+        assert raw_to.rstrip().endswith("<student@example.com>")
+        name, addr = parseaddr(raw_to)
+        assert addr == "student@example.com"
+        assert str(make_header(decode_header(name))) == "José García"
+
 
 # ── Email Body Extraction ────────────────────────────────────────────
 
