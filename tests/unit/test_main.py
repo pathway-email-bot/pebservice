@@ -161,3 +161,63 @@ class TestFeedbackRateLimit:
         # Second request from same IP should be blocked
         result = _check_feedback_rate_limit("192.168.1.1")
         assert result is not None
+
+
+class TestIsAutomatedSender:
+    """The bot must never answer mail that a machine sent.
+
+    Regression for the June and August 2026 loops, where the bot answered
+    Gmail's own "You have reached a limit for sending mail" bounces.
+    """
+
+    def test_real_student_is_not_automated(self):
+        from service.main import is_automated_sender
+        headers = [{"name": "From", "value": "Ada <ada@gmail.com>"}]
+        assert is_automated_sender("ada@gmail.com", headers) is False
+
+    @pytest.mark.parametrize("addr", [
+        "mailer-daemon@googlemail.com",
+        "MAILER-DAEMON@googlemail.com",
+        "postmaster@outlook.com",
+        "noreply@pathway-email-bot-6543.firebaseapp.com",
+        "no-reply@accounts.google.com",
+        "donotreply@example.com",
+        "pathwayemailbot@gmail.com",
+        "PathwayEmailBot@gmail.com",
+        "",
+    ])
+    def test_system_addresses_are_automated(self, addr):
+        from service.main import is_automated_sender
+        assert is_automated_sender(addr, []) is True
+
+    @pytest.mark.parametrize("name,value", [
+        ("Auto-Submitted", "auto-replied"),
+        ("Auto-Submitted", "auto-generated"),
+        ("Precedence", "bulk"),
+        ("X-Failed-Recipients", "someone@example.com"),
+        ("Content-Type", "multipart/report; report-type=delivery-status"),
+    ])
+    def test_automation_headers_are_detected(self, name, value):
+        from service.main import is_automated_sender
+        headers = [{"name": name, "value": value}]
+        assert is_automated_sender("someone@example.com", headers) is True
+
+    def test_auto_submitted_no_is_a_person(self):
+        from service.main import is_automated_sender
+        headers = [{"name": "Auto-Submitted", "value": "no"}]
+        assert is_automated_sender("someone@example.com", headers) is False
+
+    def test_bounce_gets_no_reply(self):
+        """A bounce must not reach the 'no active scenario' redirect reply."""
+        import service.main as main_mod
+        bounce = {
+            "threadId": "t1",
+            "payload": {"headers": [
+                {"name": "From", "value": "Mail Delivery Subsystem <mailer-daemon@googlemail.com>"},
+                {"name": "Subject", "value": "Delivery Status Notification (Failure)"},
+            ]},
+        }
+        with patch.object(main_mod, "send_reply") as send_reply, \
+             patch.object(main_mod, "extract_email_body", return_value="You have reached a limit for sending mail."):
+            main_mod.process_single_message(MagicMock(), bounce)
+        send_reply.assert_not_called()

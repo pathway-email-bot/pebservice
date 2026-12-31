@@ -87,6 +87,44 @@ def get_header(headers, name, default=""):
     return next((h['value'] for h in headers if h['name'].lower() == name_lower), default)
 
 
+# Local parts that only ever belong to mail systems, never to a student.
+_AUTOMATED_LOCAL_PARTS = (
+    "mailer-daemon", "postmaster", "noreply", "no-reply", "no_reply",
+    "donotreply", "do-not-reply", "bounce", "bounces",
+)
+
+
+def is_automated_sender(sender_email, headers):
+    """True when a message came from a machine and must never be answered.
+
+    Answering a bounce is what caused the June and August 2026 mail loops:
+    Gmail returned "You have reached a limit for sending mail" from Mail
+    Delivery Subsystem, the bot answered it with the "start a scenario first"
+    redirect, that answer bounced too, and about 125,000 messages piled up
+    each time while real students got nothing.
+
+    Checks, in order: our own address, well-known system local parts, and the
+    standard headers automated mail carries (RFC 3834 Auto-Submitted,
+    Precedence, X-Failed-Recipients, and a multipart/report body).
+    """
+    addr = (sender_email or "").strip().lower()
+    if not addr or addr == BOT_EMAIL.lower():
+        return True
+    local = addr.split("@", 1)[0]
+    if any(part in local for part in _AUTOMATED_LOCAL_PARTS):
+        return True
+    auto_submitted = get_header(headers, "Auto-Submitted", "").strip().lower()
+    if auto_submitted and auto_submitted != "no":
+        return True
+    if get_header(headers, "Precedence", "").strip().lower() in ("bulk", "junk", "list", "auto_reply"):
+        return True
+    if get_header(headers, "X-Failed-Recipients", ""):
+        return True
+    if "multipart/report" in get_header(headers, "Content-Type", "").lower():
+        return True
+    return False
+
+
 # ============================================================================
 # Name personalisation helpers
 # ============================================================================
@@ -227,7 +265,7 @@ def process_single_message(service, msg):
         logger.info(f"Email from: {sender_email} | Subject: {subject}")
 
         # Guard: Don't reply to self or bots to avoid loops
-        if sender_email == BOT_EMAIL or "noreply" in sender_email.lower():
+        if is_automated_sender(sender_email, headers):
              logger.info(f"Skipping auto-reply for likely bot/self: {sender}")
              return
 
