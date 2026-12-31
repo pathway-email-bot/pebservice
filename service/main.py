@@ -409,12 +409,12 @@ def process_single_message(service, msg):
     Returns the outcome written to mail_log (for example 'graded',
     'no_matching_attempt', 'grading_failed').
     """
-    result = {'outcome': 'error'}
-    _process_single_message(service, msg, result)
-    return result['outcome']
+    outcome_box = {'outcome': 'error'}
+    _process_single_message(service, msg, outcome_box)
+    return outcome_box['outcome']
 
 
-def _process_single_message(service, msg, result):
+def _process_single_message(service, msg, outcome_box):
     sender = 'Unknown'
     sender_email = None
     claimed_attempt_id = None
@@ -571,7 +571,7 @@ def _process_single_message(service, msg, result):
         logger.error(f"process_single_message FAILED for {sender}: {e}", exc_info=True)
         details['error'] = f"{type(e).__name__}: {e}"[:300]
     finally:
-        result['outcome'] = outcome
+        outcome_box['outcome'] = outcome
         try:
             from firestore_client import record_mail_outcome
             if msg.get('id'):

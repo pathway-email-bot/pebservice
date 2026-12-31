@@ -753,7 +753,10 @@ class TestGradingSuccessPath:
         grading = MagicMock(scores=[score], total_score=4, max_total_score=5,
                             overall_comment="Good start.", revision_example="Dear Sam, ...")
         agent = MagicMock()
-        agent.evaluate_and_respond.return_value = MagicMock(grading=grading, counterpart_reply=counterpart_reply)
+        # A plain object, like the real result: it must not be confused with
+        # the outcome holder inside process_single_message.
+        from types import SimpleNamespace
+        agent.evaluate_and_respond.return_value = SimpleNamespace(grading=grading, counterpart_reply=counterpart_reply)
         msg = {
             "id": "m1", "threadId": "t1",
             "payload": {"headers": [
@@ -772,7 +775,7 @@ class TestGradingSuccessPath:
              patch.object(main_mod, "EmailAgent", return_value=agent), \
              patch.object(main_mod, "send_reply") as send, \
              patch.object(main_mod, "extract_email_body", return_value="Hi Sam"):
-            main_mod.process_single_message(MagicMock(), msg)
+            assert main_mod.process_single_message(MagicMock(), msg) == "graded"
         return store, send, record, release
 
     def test_grade_is_stored_and_feedback_sent(self):
