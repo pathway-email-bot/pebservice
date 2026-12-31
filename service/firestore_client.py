@@ -96,6 +96,8 @@ def update_attempt_graded(
     feedback: str,
     rubric_scores: list | None = None,
     revision_example: str = "",
+    grading_model: str = "",
+    rubric_version: str = "",
 ):
     """
     Mark attempt as graded with results.
@@ -123,6 +125,12 @@ def update_attempt_graded(
         update_data['rubricScores'] = rubric_scores
     if revision_example:
         update_data['revisionExample'] = revision_example
+    # Which model and rubric produced this score, so scores from before and
+    # after a change can be told apart.
+    if grading_model:
+        update_data['gradingModel'] = grading_model
+    if rubric_version:
+        update_data['rubricVersion'] = rubric_version
     attempt_ref.update(update_data)
     
     # Clear active scenario if this was the active one
@@ -186,3 +194,24 @@ def claim_attempt_for_grading(email: str, attempt_id: str) -> bool:
 
     return _txn(db.transaction())
 
+
+def release_attempt_claim(email: str, attempt_id: str) -> bool:
+    """Undo a claim when grading failed (grading → pending).
+
+    Returns True if the attempt was put back to pending.
+    """
+    db = get_firestore_client()
+    attempt_ref = (
+        db.collection('users').document(email)
+        .collection('attempts').document(attempt_id)
+    )
+
+    @firestore.transactional
+    def _txn(transaction):
+        snap = attempt_ref.get(transaction=transaction)
+        if snap.exists and snap.to_dict().get('status') == 'grading':
+            transaction.update(attempt_ref, {'status': 'pending'})
+            return True
+        return False
+
+    return _txn(db.transaction())

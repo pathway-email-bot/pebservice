@@ -29,10 +29,12 @@ file at the root of the source directory.
 """
 
 import base64
+import html
 import json
 import os
 import logging
 from datetime import datetime, timezone
+from email.utils import parseaddr
 from pathlib import Path
 
 from flask import Flask, Request, request, jsonify
@@ -75,6 +77,7 @@ except ValueError:
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_RUBRIC_PATH = BASE_DIR / "email_agent/rubrics/peb_rubric_v1.json"
 BOT_EMAIL = "pathwayemailbot@gmail.com"
+GRADING_MODEL = "gpt-4.1"
 CORS_ORIGIN = "https://pathway-email-bot.github.io"
 
 # Canary log to verify logging is working in Cloud Functions
@@ -201,13 +204,23 @@ def process_email():
                 effective_id = stored_id or history_id
                 logger.info(f"Fetching history: stored={stored_id}, notification={history_id}, using={effective_id}")
 
-                history = service.users().history().list(
-                    userId='me', startHistoryId=effective_id, labelId='INBOX'
-                ).execute()
-                changes = history.get('history', [])
+                try:
+                    changes, new_history_id = fetch_history(service, effective_id)
+                except Exception as e:
+                    # Gmail answers 404 when the stored cursor is too old to
+                    # replay. Without a reset every later notification fails
+                    # the same way, so restart from this notification.
+                    if getattr(getattr(e, 'resp', None), 'status', None) != 404:
+                        raise
+                    logger.error(
+                        f"History cursor {effective_id} is no longer valid; "
+                        f"resetting to {history_id}. Mail between the two is not replayed."
+                    )
+                    update_last_history_id(history_id)
+                    return "OK"
 
                 # Advance cursor before processing (safe: attempt claim prevents double work)
-                new_history_id = history.get('historyId', history_id)
+                new_history_id = new_history_id or history_id
                 update_last_history_id(new_history_id)
                 logger.info(f"Advanced history cursor to {new_history_id}")
 
@@ -222,9 +235,15 @@ def process_email():
                         message_id = record.get('message', {}).get('id')
                         if message_id:
                             logger.info(f"Processing added message ID: {message_id}")
-                            msg = service.users().messages().get(
-                                userId='me', id=message_id, format='full'
-                            ).execute()
+                            # One unreadable message (deleted, moved) must not
+                            # drop the rest of the batch: the cursor has moved on.
+                            try:
+                                msg = service.users().messages().get(
+                                    userId='me', id=message_id, format='full'
+                                ).execute()
+                            except Exception as e:
+                                logger.warning(f"Could not fetch message {message_id}: {e}")
+                                continue
                             process_single_message(service, msg)
                             msg_count += 1
 
@@ -244,20 +263,47 @@ def process_email():
     return "OK"
 
 
+def fetch_history(service, start_history_id):
+    """Return (changes, latest_history_id) for INBOX since start_history_id.
+
+    Follows nextPageToken: a busy hour returns more than one page, and
+    reading only the first page silently skipped the rest.
+    """
+    changes = []
+    latest = None
+    page_token = None
+    while True:
+        kwargs = dict(userId='me', startHistoryId=start_history_id, labelId='INBOX')
+        if page_token:
+            kwargs['pageToken'] = page_token
+        page = service.users().history().list(**kwargs).execute()
+        changes.extend(page.get('history', []))
+        latest = page.get('historyId', latest)
+        page_token = page.get('nextPageToken')
+        if not page_token:
+            return changes, latest
+
+
 @log_function
 def process_single_message(service, msg):
     """Parse email content and grade it."""
+    sender = 'Unknown'
+    sender_email = None
+    claimed_attempt_id = None
     try:
-        from firestore_client import get_active_scenario, update_attempt_graded, claim_attempt_for_grading
+        from firestore_client import (
+            get_active_scenario, update_attempt_graded,
+            claim_attempt_for_grading, release_attempt_claim,
+        )
 
         headers = msg.get('payload', {}).get('headers', [])
         subject = get_header(headers, 'Subject', 'No Subject')
         sender = get_header(headers, 'From', 'Unknown')
 
-        # Extract sender email from "Name <email@example.com>" format
-        sender_email = sender
-        if '<' in sender and '>' in sender:
-            sender_email = sender.split('<')[1].split('>')[0].strip()
+        # Extract the address from "Name <email@example.com>". Lower-cased
+        # because accounts are stored under the lower-cased sign-in address,
+        # while a From header keeps whatever capitals the student typed.
+        sender_email = (parseaddr(sender)[1] or sender).strip().lower()
 
         # Extract body using robust MIME parsing
         body = extract_email_body(msg) or "No Body"
@@ -290,6 +336,7 @@ def process_single_message(service, msg):
         if not claim_attempt_for_grading(sender_email, attempt_id):
             logger.info(f"Attempt {attempt_id} already claimed/graded — skipping")
             return
+        claimed_attempt_id = attempt_id
 
         # Load scenario and rubric
         scenario = load_scenario(scenario_id)
@@ -304,7 +351,7 @@ def process_single_message(service, msg):
         logger.info(f"Grading email for scenario {scenario_id} from {sender_email}...")
 
         agent = EmailAgent(
-            model="gpt-4.1",
+            model=GRADING_MODEL,
             temperature=0.2,
             scenario=scenario,
             api_key=api_key
@@ -343,7 +390,10 @@ def process_single_message(service, msg):
                 feedback=result.grading.overall_comment,
                 rubric_scores=rubric_scores,
                 revision_example=result.grading.revision_example,
+                grading_model=GRADING_MODEL,
+                rubric_version=DEFAULT_RUBRIC_PATH.stem,
             )
+            claimed_attempt_id = None  # graded: nothing left to release
             logger.info(f"Grading complete. Updated Firestore: score={result.grading.total_score}/{result.grading.max_total_score}")
 
         # Send reply
@@ -376,6 +426,16 @@ def process_single_message(service, msg):
 
     except Exception as e:
         logger.error(f"process_single_message FAILED for {sender}: {e}", exc_info=True)
+    finally:
+        # Grading did not finish (model error, missing key, empty result).
+        # Put the attempt back to pending so the student's next email is
+        # graded, instead of leaving it stuck in "grading" for good.
+        if claimed_attempt_id:
+            try:
+                release_attempt_claim(sender_email, claimed_attempt_id)
+                logger.warning(f"Released ungraded attempt {claimed_attempt_id} back to pending")
+            except Exception as e:
+                logger.error(f"Could not release attempt {claimed_attempt_id}: {e}", exc_info=True)
 
 
 # ============================================================================
@@ -834,7 +894,10 @@ def submit_feedback():
 
         email_body = "\n".join(plain_lines)
 
-        # HTML version
+        # HTML version. Everything typed by the visitor is escaped first.
+        message_html = html.escape(message)
+        email_html_safe = html.escape(email or 'anonymous')
+        page_html = html.escape(page)
         star_html = ''.join(
             f'<span style="color:#F59E0B;font-size:24px;">★</span>' if i < stars
             else f'<span style="color:#D1D5DB;font-size:24px;">☆</span>'
@@ -844,7 +907,7 @@ def submit_feedback():
         error_section = ""
         if console_errors:
             error_items = "".join(
-                f'<li style="margin-bottom:4px;font-family:monospace;font-size:12px;color:#991B1B;">{err}</li>'
+                f'<li style="margin-bottom:4px;font-family:monospace;font-size:12px;color:#991B1B;">{html.escape(str(err))}</li>'
                 for err in console_errors[:10]
             )
             error_section = f"""
@@ -875,13 +938,13 @@ def submit_feedback():
         <!-- Message -->
         <tr><td style="padding:16px 32px;">
           <h3 style="margin:0 0 8px; color:#374151; font-size:14px;">Message</h3>
-          <div style="background:#F9FAFB; border:1px solid #E5E7EB; border-radius:8px; padding:16px; color:#374151; font-size:14px; line-height:1.6; white-space:pre-wrap;">{message}</div>
+          <div style="background:#F9FAFB; border:1px solid #E5E7EB; border-radius:8px; padding:16px; color:#374151; font-size:14px; line-height:1.6; white-space:pre-wrap;">{message_html}</div>
         </td></tr>
         <!-- Metadata -->
         <tr><td style="padding:8px 32px 24px;">
           <table width="100%" cellpadding="4" cellspacing="0" style="font-size:13px; color:#6B7280;">
-            <tr><td style="font-weight:600;width:60px;">From</td><td>{email or 'anonymous'}</td></tr>
-            <tr><td style="font-weight:600;">Page</td><td>{page}</td></tr>
+            <tr><td style="font-weight:600;width:60px;">From</td><td>{email_html_safe}</td></tr>
+            <tr><td style="font-weight:600;">Page</td><td>{page_html}</td></tr>
             <tr><td style="font-weight:600;">IP</td><td>{client_ip}</td></tr>
             <tr><td style="font-weight:600;">Time</td><td>{timestamp}</td></tr>
           </table>

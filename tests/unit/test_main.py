@@ -221,3 +221,135 @@ class TestIsAutomatedSender:
              patch.object(main_mod, "extract_email_body", return_value="You have reached a limit for sending mail."):
             main_mod.process_single_message(MagicMock(), bounce)
         send_reply.assert_not_called()
+
+
+class _Http404(Exception):
+    """Stands in for googleapiclient's HttpError with a 404 status."""
+    resp = MagicMock(status=404)
+
+
+class TestFetchHistory:
+    """History paging and stale-cursor recovery in process_email."""
+
+    def test_follows_next_page_token(self):
+        from service.main import fetch_history
+        service = MagicMock()
+        service.users().history().list().execute.side_effect = [
+            {"history": [{"id": "1"}], "historyId": "10", "nextPageToken": "p2"},
+            {"history": [{"id": "2"}], "historyId": "20"},
+        ]
+        changes, latest = fetch_history(service, "5")
+        assert [c["id"] for c in changes] == ["1", "2"]
+        assert latest == "20"
+
+    def test_no_history_returns_empty(self):
+        from service.main import fetch_history
+        service = MagicMock()
+        service.users().history().list().execute.return_value = {"historyId": "7"}
+        assert fetch_history(service, "5") == ([], "7")
+
+
+class TestProcessSingleMessageRecovery:
+    """Sender matching and what happens when grading fails."""
+
+    @staticmethod
+    def _msg(from_value):
+        return {
+            "threadId": "t1",
+            "payload": {"headers": [
+                {"name": "From", "value": from_value},
+                {"name": "Subject", "value": "Re: hello"},
+            ]},
+        }
+
+    def test_sender_address_is_lower_cased_for_lookup(self):
+        """Accounts are keyed by lower-case address; From keeps capitals."""
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=None) as lookup, \
+             patch.object(main_mod, "send_reply"), \
+             patch.object(main_mod, "extract_email_body", return_value="hi"):
+            main_mod.process_single_message(MagicMock(), self._msg("Ana Li <Ana.Li@Example.com>"))
+        lookup.assert_called_once_with("ana.li@example.com")
+
+    def test_failed_grading_releases_the_claim(self):
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=("s1", "a1")), \
+             patch.object(firestore_client, "claim_attempt_for_grading", return_value=True), \
+             patch.object(firestore_client, "release_attempt_claim") as release, \
+             patch.object(main_mod, "load_scenario", side_effect=RuntimeError("model down")), \
+             patch.object(main_mod, "send_reply"), \
+             patch.object(main_mod, "extract_email_body", return_value="hi"):
+            main_mod.process_single_message(MagicMock(), self._msg("s@example.com"))
+        release.assert_called_once_with("s@example.com", "a1")
+
+    def test_unclaimed_attempt_is_not_released(self):
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=("s1", "a1")), \
+             patch.object(firestore_client, "claim_attempt_for_grading", return_value=False), \
+             patch.object(firestore_client, "release_attempt_claim") as release, \
+             patch.object(main_mod, "extract_email_body", return_value="hi"):
+            main_mod.process_single_message(MagicMock(), self._msg("s@example.com"))
+        release.assert_not_called()
+
+
+class TestProcessEmailBatch:
+    """process_email: a stale cursor resets, and one bad message is skipped."""
+
+    @staticmethod
+    def _call(service):
+        import base64, json
+        import service.main as main_mod
+        import firestore_client
+        data = base64.b64encode(json.dumps(
+            {"emailAddress": "bot@example.com", "historyId": "900"}).encode()).decode()
+        with main_mod.app.test_request_context(
+                "/process_email", method="POST", json={"message": {"data": data}}), \
+             patch.dict("os.environ", {"K_SERVICE": ""}), \
+             patch.object(main_mod, "get_gmail_service", return_value=service), \
+             patch.object(firestore_client, "get_last_history_id", return_value="100"), \
+             patch.object(firestore_client, "update_last_history_id") as update, \
+             patch.object(main_mod, "process_single_message") as single:
+            result = main_mod.process_email()
+        return result, update, single
+
+    def test_stale_cursor_resets_to_notification(self):
+        service = MagicMock()
+        service.users().history().list().execute.side_effect = _Http404()
+        result, update, single = self._call(service)
+        assert result == "OK"
+        update.assert_called_once_with("900")
+        single.assert_not_called()
+
+    def test_unreadable_message_does_not_drop_the_rest(self):
+        service = MagicMock()
+        service.users().history().list().execute.return_value = {
+            "historyId": "950",
+            "history": [{"messagesAdded": [{"message": {"id": "m1"}}, {"message": {"id": "m2"}}]}],
+        }
+        service.users().messages().get().execute.side_effect = [_Http404(), {"id": "m2"}]
+        result, update, single = self._call(service)
+        update.assert_called_once_with("950")
+        assert single.call_count == 1
+        assert single.call_args[0][1] == {"id": "m2"}
+
+
+class TestFeedbackEmailEscaping:
+    def test_visitor_text_is_escaped_in_html(self):
+        import base64
+        import service.main as main_mod
+        main_mod._feedback_last_sent.clear()
+        with main_mod.app.test_request_context(
+                "/submit_feedback", method="POST",
+                json={"message": "<script>x</script>", "stars": 5, "page": "p"}), \
+             patch.object(main_mod, "get_gmail_service", return_value=MagicMock()), \
+             patch.object(main_mod, "rate_limited_send") as send:
+            main_mod.submit_feedback()
+        from email import message_from_bytes
+        parsed = message_from_bytes(base64.urlsafe_b64decode(send.call_args[0][1]))
+        html_part = next(p for p in parsed.walk() if p.get_content_type() == "text/html")
+        html_text = html_part.get_payload(decode=True).decode("utf-8")
+        assert "&lt;script&gt;x&lt;/script&gt;" in html_text
+        assert "<script>x</script>" not in html_text

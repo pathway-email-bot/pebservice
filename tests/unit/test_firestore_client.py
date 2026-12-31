@@ -92,3 +92,51 @@ class TestUpdateAttemptGraded:
             assert call_args["rubricScores"][0]["name"] == "Tone & respect"
             assert call_args["rubricScores"][0]["justification"] == "Good tone."
             assert call_args["revisionExample"] == "Dear Manager, I apologize for..."
+
+
+class TestGradingMetadataAndRelease:
+    """Model/rubric version on graded attempts, and undoing a failed claim."""
+
+    def test_graded_attempt_records_model_and_rubric(self):
+        with patch("service.firestore_client.get_firestore_client") as mock_client:
+            mock_db = MagicMock()
+            mock_client.return_value = mock_db
+            attempt_ref = (mock_db.collection.return_value.document.return_value
+                           .collection.return_value.document.return_value)
+
+            from service.firestore_client import update_attempt_graded
+            update_attempt_graded("s@example.com", "a1", 30, 35, "ok",
+                                  grading_model="gpt-4.1", rubric_version="peb_rubric_v1")
+
+            written = attempt_ref.update.call_args[0][0]
+            assert written["gradingModel"] == "gpt-4.1"
+            assert written["rubricVersion"] == "peb_rubric_v1"
+
+    def test_metadata_is_optional(self):
+        with patch("service.firestore_client.get_firestore_client") as mock_client:
+            mock_db = MagicMock()
+            mock_client.return_value = mock_db
+            attempt_ref = (mock_db.collection.return_value.document.return_value
+                           .collection.return_value.document.return_value)
+
+            from service.firestore_client import update_attempt_graded
+            update_attempt_graded("s@example.com", "a1", 30, 35, "ok")
+
+            written = attempt_ref.update.call_args[0][0]
+            assert "gradingModel" not in written and "rubricVersion" not in written
+
+    @pytest.mark.parametrize("status,expected", [("grading", True), ("pending", False), ("graded", False)])
+    def test_release_only_undoes_a_grading_claim(self, status, expected):
+        snap = MagicMock()
+        snap.exists = True
+        snap.to_dict.return_value = {"status": status}
+        with patch("service.firestore_client.get_firestore_client") as mock_client, \
+             patch("service.firestore_client.firestore.transactional", lambda f: f):
+            mock_db = MagicMock()
+            mock_client.return_value = mock_db
+            attempt_ref = (mock_db.collection.return_value.document.return_value
+                           .collection.return_value.document.return_value)
+            attempt_ref.get.return_value = snap
+
+            from service.firestore_client import release_attempt_claim
+            assert release_attempt_claim("s@example.com", "a1") is expected
