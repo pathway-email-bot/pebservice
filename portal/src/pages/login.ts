@@ -39,6 +39,13 @@ export function renderLoginPage(container: HTMLElement): void {
     </div>
   `;
 
+  // A sign-in link opened in another browser or device lands here.
+  if (new URLSearchParams(window.location.search).get('error') === 'different-browser') {
+    showMessage(container, 'info',
+      'That sign-in link was opened in a different browser or device from the one that asked for it. ' +
+      'Enter your email below to get a new link, then open it in this same browser.');
+  }
+
   // Set up form handling
   const form = document.getElementById('login-form') as HTMLFormElement;
   const emailInput = document.getElementById('email') as HTMLInputElement;
@@ -109,7 +116,7 @@ function showSpamWarning(container: HTMLElement): void {
         <ol>
             <li>Open the email in your spam folder</li>
             <li>Click <strong>"Not spam"</strong> or <strong>"Report not spam"</strong></li>
-            <li>Add <em>noreply@pathway-email-bot-6543.firebaseapp.com</em> to your contacts</li>
+            <li>Add <em>pathwayemailbot@gmail.com</em> to your contacts</li>
         </ol>
         <p style="margin-bottom:0">This also helps future emails from Pathway Email Bot reach your inbox.</p>
     `;

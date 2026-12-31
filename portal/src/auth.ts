@@ -105,7 +105,7 @@ export async function completeMagicLinkSignIn(): Promise<User | null> {
     // If missing (different browser/device), redirect to login
     if (!email) {
         debugLog('Email not in localStorage - link opened in different browser/device');
-        window.location.href = '/?error=different-browser';
+        window.location.href = `${import.meta.env.BASE_URL}?error=different-browser`;
         return null;
     }
 

@@ -904,7 +904,7 @@ function renderUnauthenticatedView(container: HTMLElement): void {
       <div class="card" style="max-width: 400px; margin: 100px auto; text-align: center;">
         <h2>Please Sign In</h2>
         <p>You need to sign in to view the practice scenarios.</p>
-        <a href="/" class="btn btn-primary" style="display: inline-block; text-decoration: none;">
+        <a href="${import.meta.env.BASE_URL}" class="btn btn-primary" style="display: inline-block; text-decoration: none;">
           Go to Login
         </a>
       </div>
