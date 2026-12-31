@@ -620,7 +620,7 @@ def start_scenario():
 
     except Exception as e:
         logger.error(f"Error in start_scenario: {e}", exc_info=True)
-        return {'error': str(e)}, 500, cors_headers
+        return {'error': 'Could not start the scenario. Please try again in a minute.'}, 500, cors_headers
 
 
 # ============================================================================
@@ -1016,7 +1016,7 @@ def submit_feedback():
           <table width="100%" cellpadding="4" cellspacing="0" style="font-size:13px; color:#6B7280;">
             <tr><td style="font-weight:600;width:60px;">From</td><td>{email_html_safe}</td></tr>
             <tr><td style="font-weight:600;">Page</td><td>{page_html}</td></tr>
-            <tr><td style="font-weight:600;">IP</td><td>{client_ip}</td></tr>
+            <tr><td style="font-weight:600;">IP</td><td>{html.escape(client_ip)}</td></tr>
             <tr><td style="font-weight:600;">Time</td><td>{timestamp}</td></tr>
           </table>
         </td></tr>{error_section}
@@ -1092,7 +1092,7 @@ def warmup():
         # Don't fail the warmup if watch check errors — container is still warm
         _last_warmup_at = now  # still count as checked to avoid retry storms
         logger.warning(f"Warmup watch check failed: {e}", exc_info=True)
-        return jsonify({'status': 'ok', 'watch': 'error', 'detail': str(e)}), 200
+        return jsonify({'status': 'ok', 'watch': 'error'}), 200
 
 
 @app.route('/health', methods=['GET'])

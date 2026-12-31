@@ -111,3 +111,20 @@ class TestGetOpenaiApiKey:
                 os.environ.pop("OPENAI_API_KEY", None)
                 from service.secret_utils import get_openai_api_key
                 assert get_openai_api_key() is None
+
+
+class TestSecretsAreNotLogged:
+    """log_function logs return values, so secret getters must not use it."""
+
+    def test_secret_values_never_reach_the_log(self, caplog):
+        import logging
+        from service import secret_utils
+        client = MagicMock()
+        client.access_secret_version.return_value.payload.data = b"super-secret-value"
+        with patch.object(secret_utils, "_get_sm_client", return_value=client), \
+             patch.dict("os.environ", {"GCP_PROJECT": "p", "OPENAI_API_KEY": "sk-secret-key"}, clear=False), \
+             caplog.at_level(logging.DEBUG):
+            assert secret_utils.get_secret("anything") == "super-secret-value"
+            assert secret_utils.get_openai_api_key() == "sk-secret-key"
+        assert "super-secret-value" not in caplog.text
+        assert "sk-secret-key" not in caplog.text

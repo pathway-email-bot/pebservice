@@ -88,8 +88,12 @@ def _format_params(func: Callable, args: tuple, kwargs: dict) -> str:
             parts.append(f"{name}=***")
         elif isinstance(value, str) and len(value) > 80:
             parts.append(f"{name}='{value[:80]}...'")
-        else:
+        elif value is None or isinstance(value, (str, int, float, bool)):
             parts.append(f"{name}={value!r}")
+        else:
+            # Dicts, lists and objects (a whole Gmail message, a student's
+            # email) are summarised, never written out in full.
+            parts.append(f"{name}={_summarize(value, max_len=80)}")
     
     return ", ".join(parts)
 

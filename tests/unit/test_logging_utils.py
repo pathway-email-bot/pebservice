@@ -177,3 +177,18 @@ class TestLogFunctionDecorator:
         exit_calls = [str(c) for c in mock_logger.info.call_args_list if "◀" in str(c)]
         assert len(exit_calls) > 0
         assert "s]" in exit_calls[0]
+
+
+class TestLargeArgumentsAreSummarised:
+    def test_message_dict_is_not_written_out(self, caplog):
+        import logging
+        from service.logging_utils import log_function
+
+        @log_function
+        def handle(service, msg):
+            return None
+
+        with caplog.at_level(logging.INFO):
+            handle(object(), {"id": "m1", "payload": {"body": "PRIVATE STUDENT TEXT"}})
+        assert "PRIVATE STUDENT TEXT" not in caplog.text
+        assert "msg=dict(2 keys" in caplog.text

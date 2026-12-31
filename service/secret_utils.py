@@ -59,7 +59,8 @@ def get_project_id() -> str:
     return _project_id
 
 
-@log_function
+# No @log_function on the two functions below: that decorator logs return
+# values, and these return secrets.
 def get_secret(secret_id: str) -> str:
     """Fetch a secret value from Secret Manager.
 
@@ -72,7 +73,6 @@ def get_secret(secret_id: str) -> str:
     return response.payload.data.decode("UTF-8").strip()
 
 
-@log_function
 def get_openai_api_key() -> str | None:
     """Return the OpenAI API key (deployed env var → Secret Manager fallback).
 

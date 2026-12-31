@@ -103,7 +103,8 @@ class TestWarmupEndpoint:
         assert response.status_code == 200
         assert data['status'] == 'ok'
         assert data['watch'] == 'error'
-        assert 'Gmail quota' in data['detail']
+        # Internal error text is logged, not returned to anonymous callers
+        assert 'detail' not in data
 
     @patch('service.main.ensure_watch', side_effect=Exception("fail"))
     @patch('service.main.get_gmail_service')
