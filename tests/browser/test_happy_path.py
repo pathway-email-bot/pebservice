@@ -368,13 +368,15 @@ class TestHappyPath:
         _snap(page, "08_email_sent")
 
         # ── Step 7: Wait for score to appear in UI ───────────────
-        # The score badge should appear on the card once grading completes.
+        # The score indicator (e.g. "22/25") appears on the card header once
+        # grading completes.
         # Firestore real-time listener auto-updates the DOM.
         # Note: a "Score pending..." badge may be visible immediately, so we
         # check for actual score content (contains "/") not just visibility.
         score_locator = page.locator(
-            f'.scenario-card[data-scenario-id="{scenario_id}"] .score-badge'
-        )
+            f'.scenario-card[data-scenario-id="{scenario_id}"] '
+            '.score-indicator:not(.pending)'
+        ).first
 
         start_time = time.time()
         while time.time() - start_time < POLL_TIMEOUT:
@@ -474,8 +476,9 @@ class TestHappyPath:
 
         # ── Step 12: Wait for score to appear in UI ──────────────
         reply_score_locator = page.locator(
-            f'.scenario-card[data-scenario-id="{reply_scenario_id}"] .score-badge'
-        )
+            f'.scenario-card[data-scenario-id="{reply_scenario_id}"] '
+            '.score-indicator:not(.pending)'
+        ).first
 
         start_time = time.time()
         while time.time() - start_time < POLL_TIMEOUT:
