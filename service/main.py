@@ -452,8 +452,9 @@ def process_single_message(service, msg):
             outcome = 'graded_reply_failed'  # until the reply is sent
             logger.info(f"Grading complete. Updated Firestore: score={result.grading.total_score}/{result.grading.max_total_score}")
 
-        # Send reply
-        if result.counterpart_reply:
+        # Send reply. The in-character reply can be missing if that model
+        # call failed; the feedback is still sent.
+        if result.grading:
             rubric_lines = []
             for s in result.grading.scores:
                 line = f"  • {s.name}: {s.score}/{s.max_score}"
@@ -463,8 +464,8 @@ def process_single_message(service, msg):
             rubric_section = "\n".join(rubric_lines)
 
             reply_body = (
-                f"{result.counterpart_reply}\n\n"
-                f"--- FEEDBACK ---\n"
+                (f"{result.counterpart_reply}\n\n" if result.counterpart_reply else "")
+                + f"--- FEEDBACK ---\n"
                 f"Score: {result.grading.total_score}/{result.grading.max_total_score}\n\n"
                 f"Rubric Breakdown:\n{rubric_section}\n\n"
                 f"{result.grading.overall_comment}"

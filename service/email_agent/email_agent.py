@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List, Sequence
 
@@ -11,6 +12,8 @@ from langchain_openai import ChatOpenAI
 
 from .scenario_models import Scenario
 from .rubric import GLOBAL_RUBRIC, RubricItem
+
+logger = logging.getLogger(__name__)
 
 try:
     from ..logging_utils import log_function
@@ -73,6 +76,50 @@ BASE_SYSTEM_PROMPT = (
     "- Avoid slang, idioms, or cultural references that may be confusing.\n"
     "- Show how to be respectful but also confident and responsible.\n"
 )
+
+
+def parse_grading_output(raw_output: str, rubric: Sequence[RubricItem]):
+    """Turn the grading model's answer into (data, scores).
+
+    Accepts what models actually send: JSON wrapped in a code fence or in a
+    sentence, scores as "4" or 4.0. Each score is held within 0..max, and the
+    maximum comes from the rubric when the item is a rubric item, so a stray
+    number from the model cannot change what an email is scored out of.
+
+    Raises ValueError when there is nothing usable, so the caller can retry.
+    """
+    text = (raw_output or "").strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("no JSON object in grading output")
+    try:
+        data = json.loads(text[start:end + 1])
+    except json.JSONDecodeError as e:
+        raise ValueError(f"grading output is not valid JSON: {e}") from e
+    if not isinstance(data, dict) or not isinstance(data.get("scores"), list):
+        raise ValueError("grading output has no 'scores' list")
+
+    rubric_max = {item.name.strip().lower(): item.max_score for item in rubric}
+    scores: List[RubricScoreResult] = []
+    for item in data["scores"]:
+        try:
+            name = str(item["name"]).strip()
+            score = int(round(float(item["score"])))
+            fallback_max = int(round(float(item.get("max_score", 5))))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue  # skip an unreadable line; keep the rest
+        max_score = rubric_max.get(name.lower(), fallback_max)
+        scores.append(
+            RubricScoreResult(
+                name=name,
+                score=max(0, min(score, max_score)),
+                max_score=max_score,
+                justification=str(item.get("justification") or "").strip(),
+            )
+        )
+    if not scores:
+        raise ValueError("grading output has no readable scores")
+    return data, scores
 
 
 def _thread_to_text(thread: Sequence[EmailMessage]) -> str:
@@ -369,29 +416,16 @@ class EmailAgent:
             "rubric_text": rubric_text,
         }
 
-        raw_output = chain.invoke(payload).strip()
-        data = json.loads(raw_output)
+        # One more try if the model's answer cannot be read. Without it a
+        # single malformed answer left the student with no grade and no email.
+        try:
+            data, scores = parse_grading_output(chain.invoke(payload), rubric)
+        except ValueError as e:
+            logger.warning(f"Grading output unreadable, asking once more: {e}")
+            data, scores = parse_grading_output(chain.invoke(payload), rubric)
 
-        scores: List[RubricScoreResult] = []
-        total_score = 0
-        max_total_score = 0
-
-        for item in data.get("scores", []):
-            score = int(item["score"])
-            max_score = int(item.get("max_score", 5))
-            scores.append(
-                RubricScoreResult(
-                    name=item["name"],
-                    score=score,
-                    max_score=max_score,
-                    justification=str(item.get("justification", "")).strip(),
-                )
-            )
-            total_score += score
-            max_total_score += max_score
-
-        if max_total_score == 0 and scores:
-            max_total_score = sum(s.max_score for s in scores)
+        total_score = sum(s.score for s in scores)
+        max_total_score = sum(s.max_score for s in scores)
 
         model_info = {
             "model_name": model_name or getattr(self._llm, "model_name", "unknown"),
@@ -405,8 +439,8 @@ class EmailAgent:
             scores=scores,
             total_score=total_score,
             max_total_score=max_total_score,
-            overall_comment=data.get("overall_comment", "").strip(),
-            revision_example=data.get("revision_example", "").strip(),
+            overall_comment=str(data.get("overall_comment") or "").strip(),
+            revision_example=str(data.get("revision_example") or "").strip(),
             model_info=model_info,
             raw_json=data,
         )
@@ -431,7 +465,13 @@ class EmailAgent:
         )
 
         full_thread = list(prior_thread) + [student_email]
-        counterpart_reply = self.reply_as_counterpart(full_thread)
+        # The grade is already made. If the in-character reply fails, keep the
+        # grade and send the feedback without it, instead of losing both.
+        try:
+            counterpart_reply = self.reply_as_counterpart(full_thread)
+        except Exception as e:
+            logger.error(f"Counterpart reply failed; keeping the grade: {e}", exc_info=True)
+            counterpart_reply = ""
 
         return EvaluationAndReply(
             grading=grading,

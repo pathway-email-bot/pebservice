@@ -452,3 +452,59 @@ class TestMailLog:
              patch.object(main_mod, "extract_email_body", return_value="hi"):
             main_mod.process_single_message(MagicMock(), self._msg())
         send.assert_called_once()
+
+
+class TestGradingSuccessPath:
+    """match -> claim -> grade -> store -> reply, with every outside system faked."""
+
+    @staticmethod
+    def _run(counterpart_reply):
+        import service.main as main_mod
+        import firestore_client
+        score = MagicMock(score=4, max_score=5, justification="Polite.")
+        score.name = "Tone & respect"
+        grading = MagicMock(scores=[score], total_score=4, max_total_score=5,
+                            overall_comment="Good start.", revision_example="Dear Sam, ...")
+        agent = MagicMock()
+        agent.evaluate_and_respond.return_value = MagicMock(grading=grading, counterpart_reply=counterpart_reply)
+        msg = {
+            "id": "m1", "threadId": "t1",
+            "payload": {"headers": [
+                {"name": "From", "value": "Ana <Ana@Example.com>"},
+                {"name": "Subject", "value": "Re: [PEB:x] Hello"},
+                {"name": "Date", "value": "Fri, 27 Nov 2026 10:15:00 +0100"},
+            ]},
+        }
+        with patch.object(firestore_client, "get_active_scenario", return_value=("x", "a1")), \
+             patch.object(firestore_client, "claim_attempt_for_grading", return_value=True), \
+             patch.object(firestore_client, "release_attempt_claim") as release, \
+             patch.object(firestore_client, "update_attempt_graded") as store, \
+             patch.object(firestore_client, "record_mail_outcome") as record, \
+             patch.object(main_mod, "load_scenario"), patch.object(main_mod, "load_rubric"), \
+             patch.object(main_mod, "get_openai_api_key", return_value="k"), \
+             patch.object(main_mod, "EmailAgent", return_value=agent), \
+             patch.object(main_mod, "send_reply") as send, \
+             patch.object(main_mod, "extract_email_body", return_value="Hi Sam"):
+            main_mod.process_single_message(MagicMock(), msg)
+        return store, send, record, release
+
+    def test_grade_is_stored_and_feedback_sent(self):
+        store, send, record, release = self._run("Thanks Ana, noted.")
+        kwargs = store.call_args[1]
+        assert kwargs["email"] == "ana@example.com" and kwargs["attempt_id"] == "a1"
+        assert (kwargs["score"], kwargs["max_score"]) == (4, 5)
+        assert kwargs["grading_model"] == "gpt-4.1"
+        assert kwargs["rubric_version"] == "peb_rubric_v1"
+        assert kwargs["utc_offset_minutes"] == 60
+        body = send.call_args[0][2]
+        assert body.startswith("Thanks Ana, noted.")
+        assert "--- FEEDBACK ---" in body and "Score: 4/5" in body
+        assert "Tone & respect: 4/5" in body and "Good start." in body
+        assert record.call_args[0][2] == "graded"
+        release.assert_not_called()
+
+    def test_feedback_is_still_sent_without_the_in_character_reply(self):
+        store, send, record, _ = self._run("")
+        store.assert_called_once()
+        assert send.call_args[0][2].startswith("--- FEEDBACK ---")
+        assert record.call_args[0][2] == "graded"

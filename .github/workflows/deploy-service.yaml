@@ -6,7 +6,7 @@ on:
       - main
     paths:
       - 'service/**'
-      - 'tests/unit/test_*.py'
+      - 'tests/unit/**'
       - 'tests/local/**'
       - 'tests/integration/**'
       - 'tests/requirements.txt'
