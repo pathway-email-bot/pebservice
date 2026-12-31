@@ -84,7 +84,7 @@ def store_in_gcp(secret_name: str, value: str, role: str) -> bool:
     try:
         # Check if secret exists
         result = subprocess.run(
-            f'gcloud secrets describe "{secret_name}" 2>nul',
+            f'gcloud secrets describe "{secret_name}"',
             capture_output=True, text=True, shell=True
         )
 

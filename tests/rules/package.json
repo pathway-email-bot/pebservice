@@ -1,0 +1,17 @@
+{
+  "name": "peb-firestore-rules-tests",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Tests for /firestore.rules, run against the local Firestore emulator. No cloud access.",
+  "scripts": {
+    "test": "firebase emulators:exec --only firestore --project demo-peb-rules \"vitest run\"",
+    "test:running-emulator": "vitest run"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^6.0.0",
+    "firebase": "^13.0.0",
+    "firebase-tools": "^15.29.0",
+    "vitest": "^4.0.18"
+  }
+}

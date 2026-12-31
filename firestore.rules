@@ -2,59 +2,53 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // firstName (if present) must be a non-empty string ≤100 chars with no
-    // angle brackets.  We accept any script/culture but block '<' and '>' at
-    // the data layer so stored names can never contain HTML tags (XSS).
-    // Defence-in-depth: the portal also HTML-escapes at render time.
-    function isValidFirstName(data) {
-      return !('firstName' in data)
-             || (data.firstName is string
-                 && data.firstName.size() >= 1
-                 && data.firstName.size() <= 100
-                 && !data.firstName.matches('.*[<>].*'));
+    // The backend uses the Admin SDK, which bypasses these rules. Everything
+    // here is about the browser client (the student portal). Anything not
+    // matched below is denied: system/**, mail_log/**, rate-limit counters
+    // and any collection added later are backend-only by default.
+    //
+    // Tests: tests/rules/ (run in the Firestore emulator on every pull request).
+
+    // Document ids under /users are lower-cased email addresses. The portal
+    // builds the path from the signed-in user's email, which must match the
+    // token exactly and be verified (email-link sign-in verifies it).
+    function isOwner(email) {
+      return request.auth != null
+             && request.auth.token.email == email
+             && request.auth.token.email_verified == true;
     }
-    // Only these fields may be written from the client SDK.
-    // The backend uses Admin SDK (bypasses rules) for other writes.
-    function onlyAllowedFields() {
-      return request.resource.data.keys().hasOnly(
-        ['firstName', 'activeScenarioId', 'activeAttemptId']
-      );
+
+    // firstName must be a non-empty string of at most 100 characters with no
+    // angle brackets. Any script is accepted. The portal also HTML-escapes
+    // names when it renders them.
+    function hasValidFirstName(data) {
+      return data.firstName is string
+             && data.firstName.size() >= 1
+             && data.firstName.size() <= 100
+             && !data.firstName.matches('.*[<>].*');
     }
 
     match /users/{email} {
-      allow read: if request.auth != null
-                  && request.auth.token.email == email;
+      // One document at a time; the users collection cannot be listed.
+      allow get: if isOwner(email);
 
-      allow create: if request.auth != null
-                    && request.auth.token.email == email
-                    && onlyAllowedFields()
-                    && isValidFirstName(request.resource.data);
+      // The only field the portal writes is firstName (the name prompt runs
+      // before the backend has created the user document, so create is needed).
+      allow create: if isOwner(email)
+                    && request.resource.data.keys().hasOnly(['firstName'])
+                    && hasValidFirstName(request.resource.data);
 
-      allow update: if request.auth != null
-                    && request.auth.token.email == email
+      allow update: if isOwner(email)
                     && request.resource.data.diff(resource.data)
                          .affectedKeys()
-                         .hasOnly(['firstName', 'activeScenarioId', 'activeAttemptId'])
-                    && isValidFirstName(request.resource.data);
-    }
-    match /users/{email}/attempts/{attemptId} {
-      allow read: if request.auth != null
-                  && request.auth.token.email == email;
+                         .hasOnly(['firstName'])
+                    && hasValidFirstName(request.resource.data);
 
-      // Create: portal sets scenarioId, status, startedAt
-      allow create: if request.auth != null
-                    && request.auth.token.email == email
-                    && request.resource.data.keys().hasOnly(
-                         ['scenarioId', 'status', 'startedAt']
-                       );
-
-      // Update: portal can only change status (e.g. 'abandoned').
-      // Score, feedback, etc. are written by the backend via Admin SDK.
-      allow update: if request.auth != null
-                    && request.auth.token.email == email
-                    && request.resource.data.diff(resource.data)
-                         .affectedKeys()
-                         .hasOnly(['status']);
+      // Attempts are created, claimed, graded and closed by the backend only.
+      // The portal reads them (history list and live status of one attempt).
+      match /attempts/{attemptId} {
+        allow read: if isOwner(email);
+      }
     }
   }
 }

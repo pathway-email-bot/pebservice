@@ -32,7 +32,7 @@ All resources are hosted in project **`pathway-email-bot-6543`**.
 | Service Account | Purpose | Roles | Key / Auth |
 |---|---|---|---|
 | `peb-deployer@…` | **CI/CD deploy** — deploys Cloud Run and Firestore rules from GitHub Actions | `run.admin`, `artifactregistry.writer`, `iam.serviceAccountUser`, `logging.logWriter`, `pubsub.editor`, `pubsub.subscriber`, `serviceusage.serviceUsageConsumer`, `firebaserules.admin` | `deployer-key.secret.json` / GitHub secret `GCP_DEPLOYER_KEY` |
-| `peb-test-runner@…` | **Integration tests** — used by both CI and local dev | `secretmanager.secretAccessor`, `datastore.user`, `datastore.owner`* | `test-runner-key.secret.json` (local) / SA impersonation (CI) |
+| `peb-test-runner@…` | **Integration tests** — used by both CI and local dev | `secretmanager.secretAccessor`, `datastore.user`, `datastore.owner`* | `test-runner-key.secret.json` (local) / GitHub secret `GCP_TEST_SA_KEY` (CI) |
 | `peb-runtime@…` | **Cloud Run runtime** — identity the service runs as | `secretmanager.secretAccessor`, `datastore.user`, `datastore.owner`* | Automatic (GCP metadata server) |
 | `firebase-adminsdk-fbsvc@…` | Firebase Admin SDK agent (**Google-managed, do not modify**) | `firebase.sdkAdminServiceAgent`, `firebaseauth.admin`, `iam.serviceAccountTokenCreator` | — |
 | `service-687061619628@gcp-sa-pubsub.iam.gserviceaccount.com` | **Pub/Sub service agent** — invokes `peb-service` Cloud Run service | `run.invoker` on `peb-service` | — (Google-managed) |
@@ -48,9 +48,10 @@ Google client libraries check credentials in order: `GOOGLE_APPLICATION_CREDENTI
 
 | Environment | Identity | How |
 |---|---|---|
-| **Cloud Functions** | `peb-runtime@…` | Metadata server (automatic) |
+| **Cloud Run** | `peb-runtime@…` | Metadata server (automatic) |
 | **GitHub Actions — deploy** | `peb-deployer@…` | `google-github-actions/auth` sets env var |
-| **GitHub Actions — tests** | `peb-test-runner@…` | `peb-deployer` impersonates via `serviceAccountTokenCreator` |
+| **GitHub Actions — live tests** | `peb-test-runner@…` | `google-github-actions/auth` with `GCP_TEST_SA_KEY` |
+| **GitHub Actions — pull requests** | none | `test.yaml` runs only mocked and emulator tests |
 | **Local — tests** | `peb-test-runner@…` | `tests/conftest.py` auto-discovers `test-runner-key.secret.json` |
 
 ## Firestore Database
@@ -72,7 +73,7 @@ users/{email}/
   ├── activeAttemptId: string           # currently active attempt
   └── attempts/{attemptId}/
       ├── scenarioId: string
-      ├── status: "pending" | "awaiting_student_email" | "graded"
+      ├── status: "pending" | "grading" | "graded"
       ├── startedAt: timestamp
       ├── score: number (null until graded)
       ├── maxScore: number (null until graded)
@@ -85,7 +86,7 @@ users/{email}/
 1. Visit: https://console.firebase.google.com/project/pathway-email-bot-6543/firestore
 2. Click "Create Database"
 3. Select **Production mode** (for security rules)
-4. Choose location: **us-central** (match Cloud Functions region)
+4. Choose location: **us-central** (match the Cloud Run region)
 
 ### Usage
 
@@ -96,16 +97,16 @@ users/{email}/
 ### Security Rules
 
 Security rules are defined in `firestore.rules` and enforce:
-- Users can only read/write their own data (authenticated by email)
-- **Field-level restrictions**: client writes limited to known fields only
-  - User docs: `firstName`, `activeScenarioId`, `activeAttemptId`
-  - Attempts: create with `scenarioId`/`status`/`startedAt`, update only `status`
-- **Name validation**: `firstName` must be a string, 1-100 chars, no `<` or `>` (XSS prevention)
-- Cloud Run uses Admin SDK (bypass security rules) for score/feedback writes
+- A signed-in student with a verified email can read only their own user document and attempts
+- The only client write is `firstName` on the student's own user document
+- **Name validation**: `firstName` must be a string, 1-100 chars, no `<` or `>`
+- Attempts, `system/**`, `mail_log/**` and everything else are written by Cloud Run only (Admin SDK, which bypasses the rules)
 
-Deploy rules:
+Tests live in `tests/rules/` and run in the local Firestore emulator (`cd tests/rules && npm ci && npm test`, needs Java).
+
+Rules are deployed by `.github/workflows/deploy-firestore.yaml` when `firestore.rules` or `firebase.json` changes on `main`; the workflow runs the rules tests first. Manual deploy:
 ```powershell
-firebase deploy --only firestore:rules
+npx firebase-tools deploy --only firestore:rules --project pathway-email-bot-6543
 ```
 
 ### Gmail Watch Configuration
@@ -154,31 +155,28 @@ The Gmail API uses push notifications via `users.watch()`. The watch expires eve
 
 ### Syncing Secrets
 
+There is no sync script. `scripts/setup_dev.py` pulls what local development needs from Secret Manager, and the GitHub secrets below are set by hand (`gh secret set`).
+
 ```powershell
-# Sync from GCP to local dev
-python sync_secrets.py
-
-# Sync from GCP to both local and GitHub
-python sync_secrets.py --github
-
 # List all secrets in GCP
-python sync_secrets.py --list
+gcloud secrets list --project=pathway-email-bot-6543
 ```
 
 ### GitHub Secrets (Shadow Copy)
-These are synced FROM GCP Secret Manager using `sync_secrets.py --github`:
+The workflows use two repository secrets, both service-account keys set by hand with `gh secret set`: `GCP_DEPLOYER_KEY` (`peb-deployer`) and `GCP_TEST_SA_KEY` (`peb-test-runner`). The pull-request workflow (`test.yaml`) uses none.
+
 ### Setup Flow & Token Generation
 To set up or refresh your credentials:
 1. **GCP Setup**: 
-   - Enable Gmail, Cloud Functions, Pub/Sub, and Cloud Build APIs.
+   - Enable the APIs listed under "Required APIs" above.
    - Create a **Desktop app** OAuth client to get the Client ID and Secret.
 2. **Local Auth**:
-   - Use `get_token.py` to perform the OAuth flow.
-   - Run `python get_token.py`. This will open a browser to authorize the bot's Gmail account and save the refresh token to `token_capture.txt` (which is git-ignored).
+   - Run `python scripts/get_token.py --bot` (or `--test`). This opens a browser to authorize the Gmail account and stores the refresh token in Secret Manager.
 3. **Set Secrets**:
-   - Use the `gh` CLI or the script itself to push these to GitHub Secrets.
+   - The script stores the token in Secret Manager; nothing needs to be copied to GitHub.
+
 ### Infrastructure Deployment
-Use `setup_infra.ps1` to create the project, enable APIs, and configure the service account and topics.
+There is no provisioning script yet: the project, APIs, service accounts and Pub/Sub topic were created by hand. The resource tables at the top of this file are the reference (see todo.md, "Write the missing provisioning scripts").
 ### Actions
 - Deployment workflows should use the `google-github-actions/auth` for secure authentication.
 - Monitor workflow runs via `gh run list`.

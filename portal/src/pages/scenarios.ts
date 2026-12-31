@@ -8,7 +8,8 @@
 
 import { logout, getCurrentUser } from '../auth';
 import { listScenarios, startScenario, type ScenarioMetadata } from '../scenarios-api';
-import { listenToAttempt, listenToAttempts, listenToUserData, setFirstName, type Attempt } from '../firestore-service';
+import { listenToAttempts, listenToUserData, setFirstName, type Attempt } from '../firestore-service';
+import { groupAttemptsByScenario, resolveActive, type ActiveState, type LocalStart } from '../attempt-state';
 import type { User } from 'firebase/auth';
 import { escapeHtml } from '../utils';
 import { devmode } from '../devmode';
@@ -16,18 +17,65 @@ import { devmode } from '../devmode';
 // Global state
 let currentScenarios: ScenarioMetadata[] = [];
 let expandedScenarioId: string | null = null;   // which drawer is open (read-only preview)
-let activeScenarioId: string | null = null;      // which has a live pending attempt
 
-let attemptUnsubscribe: (() => void) | null = null;
+// Active state is derived (see currentActive) from these, never stored directly:
+let localStart: LocalStart | null = null;                       // scenario started in this session
+let backendActiveAttemptId: string | null | undefined = undefined; // user doc activeAttemptId (undefined = not loaded)
+let acceptedAttemptId: string | null = null;                    // attempt this page has shown as active
+let previewScenarioId: string | null = null;                    // ?devmode=preview only
+
 let attemptsUnsubscribe: (() => void) | null = null;
 let userDataUnsubscribe: (() => void) | null = null;
 let studentFirstName: string | null = null;
 
 // Attempts grouped by scenario: scenarioId -> Attempt[] (sorted newest first)
 let attemptsByScenario: Map<string, Attempt[]> = new Map();
+let firestoreAttempts: Attempt[] = [];
+let devMockAttempts: Attempt[] = [];   // DEV mock results, never written to Firestore
 
-// Stale attempt threshold: 1 hour
-const STALE_ATTEMPT_MS = 60 * 60 * 1000;
+function allAttempts(): Attempt[] {
+  return [...devMockAttempts, ...firestoreAttempts];
+}
+
+/** The attempt to show as active right now, or null. */
+function currentActive(): ActiveState | null {
+  if (previewScenarioId) {
+    return { scenarioId: previewScenarioId, attemptId: null, status: 'pending' };
+  }
+  return resolveActive({
+    attempts: allAttempts(),
+    backendActiveAttemptId,
+    localStart,
+    acceptedAttemptId,
+    now: Date.now(),
+  });
+}
+
+/**
+ * Bring the derived active state up to date after new data arrived, then re-render.
+ * Opens the drawer of an attempt restored from the backend (page load, other tab).
+ */
+function syncActiveAndRerender(): void {
+  // The user doc now points at the attempt started here: the backend has confirmed it.
+  if (localStart && localStart.attemptId && backendActiveAttemptId === localStart.attemptId) {
+    localStart.confirmed = true;
+  }
+
+  const active = currentActive();
+  if (active && active.attemptId && active.attemptId !== acceptedAttemptId) {
+    acceptedAttemptId = active.attemptId;
+    if (!localStart || localStart.attemptId !== active.attemptId) {
+      expandedScenarioId = active.scenarioId;
+    }
+  }
+
+  // The attempt started here is finished (graded, abandoned or replaced).
+  if (localStart && localStart.attemptId && (!active || active.attemptId !== localStart.attemptId)) {
+    localStart = null;
+  }
+
+  rerenderScenarios();
+}
 
 export async function renderScenariosPage(container: HTMLElement): Promise<void> {
   // main.ts handles auth routing — if we're here, user should be logged in
@@ -46,6 +94,16 @@ export async function renderScenariosPage(container: HTMLElement): Promise<void>
 }
 
 async function renderAuthenticatedView(container: HTMLElement, user: User): Promise<void> {
+  // Start clean: this can run again in the same page (sign out, sign in as someone else).
+  expandedScenarioId = null;
+  localStart = null;
+  backendActiveAttemptId = undefined;
+  acceptedAttemptId = null;
+  previewScenarioId = null;
+  attemptsByScenario = new Map();
+  firestoreAttempts = [];
+  devMockAttempts = [];
+
   // Load scenarios from bundled files
   try {
     currentScenarios = await listScenarios();
@@ -100,6 +158,13 @@ async function renderAuthenticatedView(container: HTMLElement, user: User): Prom
   // Listen to user data for firstName (piggybacks on existing user doc)
   if (userDataUnsubscribe) userDataUnsubscribe();
   userDataUnsubscribe = listenToUserData((data) => {
+    // Follow the backend's active attempt (set on start, cleared when graded)
+    const newActiveAttemptId = data?.activeAttemptId ?? null;
+    if (newActiveAttemptId !== backendActiveAttemptId) {
+      backendActiveAttemptId = newActiveAttemptId;
+      syncActiveAndRerender();
+    }
+
     const newName = data?.firstName || null;
     if (newName !== studentFirstName) {
       studentFirstName = newName;
@@ -110,7 +175,7 @@ async function renderAuthenticatedView(container: HTMLElement, user: User): Prom
       }
     }
     // Show name modal if no name is set
-    if (!studentFirstName) {
+    if (!studentFirstName && !document.querySelector('.name-modal-overlay')) {
       showNameModal(user);
     }
   });
@@ -118,8 +183,8 @@ async function renderAuthenticatedView(container: HTMLElement, user: User): Prom
   // Dev preview mode: ?devmode=preview auto-activates first scenario
   // so you can see active state styling without calling Cloud Function
   if (devmode.has('preview')) {
-    activeScenarioId = currentScenarios[0]?.id ?? null;
-    expandedScenarioId = activeScenarioId;
+    previewScenarioId = currentScenarios[0]?.id ?? null;
+    expandedScenarioId = previewScenarioId;
     rerenderScenarios();
 
     // Named sub-flags for specific preview behaviors
@@ -136,45 +201,21 @@ async function renderAuthenticatedView(container: HTMLElement, user: User): Prom
 }
 
 /**
- * Load all attempts from Firestore, group by scenario, and restore active state.
- * Sets up a real-time listener so score badges update live.
- * Auto-expires stale pending attempts older than 24 hours.
+ * Load all attempts from Firestore and group them by scenario.
+ * Sets up a real-time listener so score badges, results and the active
+ * state update live. Which attempt is active comes from the user doc's
+ * activeAttemptId (see attempt-state.ts); a pending attempt older than
+ * one hour is not restored as active on load.
  */
 function loadAttemptHistory(): void {
   if (attemptsUnsubscribe) attemptsUnsubscribe();
 
   attemptsUnsubscribe = listenToAttempts((attempts) => {
-    // Group attempts by scenario
-    attemptsByScenario = new Map();
-    for (const attempt of attempts) {
-      const existing = attemptsByScenario.get(attempt.scenarioId) || [];
-      existing.push(attempt);
-      attemptsByScenario.set(attempt.scenarioId, existing);
-    }
+    firestoreAttempts = attempts;
+    attemptsByScenario = groupAttemptsByScenario(allAttempts());
 
-    // Check for any active (pending) attempt and restore state
-    const pendingAttempt = attempts.find(a => a.status === 'pending');
-    if (pendingAttempt && !activeScenarioId) {
-      const ageMs = Date.now() - pendingAttempt.startedAt.getTime();
-      if (ageMs < STALE_ATTEMPT_MS) {
-        // Recent attempt — restore as active
-        activeScenarioId = pendingAttempt.scenarioId;
-        expandedScenarioId = pendingAttempt.scenarioId;
-
-        // Re-attach listener for this specific attempt
-        if (attemptUnsubscribe) attemptUnsubscribe();
-        attemptUnsubscribe = listenToAttempt(pendingAttempt.id, (attempt) => {
-          if (attempt && attempt.status === 'graded') {
-            updateScenarioWithGrading(pendingAttempt.scenarioId, attempt);
-          }
-        });
-      } else {
-        console.info(`[UX] Stale pending attempt for "${pendingAttempt.scenarioId}" (${Math.round(ageMs / 3600000)}h old) — not restoring as active`);
-      }
-    }
-
-    // Re-render to show score badges and restore active state
-    rerenderScenarios();
+    // Re-render to show score badges and the current active state
+    syncActiveAndRerender();
   });
 }
 
@@ -194,7 +235,6 @@ function renderUserHeader(user: User): string {
 
 function attachHeaderHandlers(): void {
   document.getElementById('logout-btn')?.addEventListener('click', async () => {
-    if (attemptUnsubscribe) attemptUnsubscribe();
     if (attemptsUnsubscribe) attemptsUnsubscribe();
     if (userDataUnsubscribe) userDataUnsubscribe();
     await logout();
@@ -394,7 +434,8 @@ async function handleStartScenario(e: Event): Promise<void> {
   if (!scenario) return;
 
   // Drawer is already open (Start button is inside it) — disable button + show spinner
-  activeScenarioId = scenarioId;
+  const thisStart: LocalStart = { scenarioId, attemptId: null, confirmed: false };
+  localStart = thisStart;
 
   const startBtn = document.querySelector(`.scenario-card[data-scenario-id="${scenarioId}"] .start-btn`) as HTMLButtonElement | null;
   if (startBtn) {
@@ -402,7 +443,6 @@ async function handleStartScenario(e: Event): Promise<void> {
     startBtn.innerHTML = '<span class="spinner"></span> Setting active scenario…';
   }
 
-  const drawer = document.querySelector(`.scenario-card[data-scenario-id="${scenarioId}"] .scenario-drawer`);
   // Update header to show active styling
   const card = document.querySelector(`.scenario-card[data-scenario-id="${scenarioId}"]`);
   card?.classList.add('active');
@@ -411,19 +451,19 @@ async function handleStartScenario(e: Event): Promise<void> {
     // Call start_scenario Cloud Function (creates attempt + sends email for REPLY)
     const result = await startScenario(scenarioId);
 
-    // Cloud Function returned — swap drawer content to active state
-    if (drawer) {
-      drawer.innerHTML = renderDrawerActive(scenario);
-      // Re-attach copy-email handler
-      drawer.querySelector('.copy-email-btn')?.addEventListener('click', handleCopyEmail);
-    }
+    // A newer Start click replaced this one while the request was in flight
+    if (localStart !== thisStart) return;
 
-    // Set up grading listener
+    // Cloud Function returned — the attempt exists; re-render into the active state.
+    // Grading results arrive through the attempts listener (loadAttemptHistory).
+    thisStart.attemptId = result.attemptId;
+    syncActiveAndRerender();
+
     if (devmode.active && result.attemptId.startsWith('mock-')) {
       // DEV mock: simulate grading after 3 seconds
       console.info('[DEV MOCK] Simulating grading in 3 seconds...');
       setTimeout(() => {
-        updateScenarioWithGrading(scenarioId, {
+        devMockAttempts.unshift({
           id: result.attemptId,
           scenarioId,
           status: 'graded',
@@ -433,25 +473,20 @@ async function handleStartScenario(e: Event): Promise<void> {
           feedback: '[DEV MOCK] Great email! Clear subject line, professional tone, and well-structured content.',
           gradedAt: new Date(),
         });
+        attemptsByScenario = groupAttemptsByScenario(allAttempts());
+        syncActiveAndRerender();
       }, 3000);
-    } else {
-      // Production: Firestore listener for real grading results
-      if (attemptUnsubscribe) {
-        attemptUnsubscribe();
-      }
-      attemptUnsubscribe = listenToAttempt(result.attemptId, (attempt) => {
-        if (attempt && attempt.status === 'graded') {
-          updateScenarioWithGrading(scenarioId, attempt);
-        }
-      });
     }
 
   } catch (error) {
     console.error('Error starting scenario:', error);
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
 
+    // A newer Start click replaced this one; its own handler owns the state now
+    if (localStart !== thisStart) return;
+
     // Reset active state but keep drawer open
-    activeScenarioId = null;
+    localStart = null;
     rerenderScenarios();
 
     // Show error on the card
@@ -468,11 +503,15 @@ function rerenderScenarios(): void {
   const listContainer = document.getElementById('scenario-list');
   if (!listContainer) return;
 
+  const active = currentActive();
+  const activeScenarioId = active?.scenarioId ?? null;
+
   listContainer.innerHTML = currentScenarios
     .map(scenario => renderScenarioCard(
       scenario,
       scenario.id === expandedScenarioId,
-      scenario.id === activeScenarioId
+      scenario.id === activeScenarioId,
+      active?.status === 'grading'
     ))
     .join('');
 
@@ -487,52 +526,6 @@ function rerenderScenarios(): void {
   attachScenarioHandlers();
 }
 
-function updateScenarioWithGrading(scenarioId: string, attempt: Attempt): void {
-  const card = document.querySelector(`.scenario-card[data-scenario-id="${scenarioId}"]`);
-  if (!card) return;
-
-  const drawer = card.querySelector('.scenario-drawer');
-  if (!drawer) return;
-
-  // Update score badge with real score
-  const badge = card.querySelector('.score-badge');
-  if (badge) {
-    badge.classList.add('scored');
-    badge.innerHTML = `⭐ Score: ${attempt.score}/${attempt.maxScore}`;
-  }
-
-  // Update status message
-  const pendingStatus = drawer.querySelector('.pending-status');
-  if (pendingStatus) {
-    pendingStatus.className = 'success-status';
-    pendingStatus.textContent = '✅ Your email has been graded!';
-  }
-
-  // Find or create grading section
-  let gradingSection = drawer.querySelector('.grading-results');
-  if (!gradingSection) {
-    gradingSection = document.createElement('div');
-    gradingSection.className = 'grading-results';
-    drawer.appendChild(gradingSection);
-  }
-
-  gradingSection.innerHTML = `
-        <div class="grading-header">
-            <h4>📊 Results</h4>
-            <div class="score">Score: ${attempt.score}/${attempt.maxScore}</div>
-        </div>
-        ${renderRubricBreakdown(attempt)}
-        <div class="feedback">
-            <p><strong>Feedback:</strong></p>
-            <p>${escapeHtml(attempt.feedback || '')}</p>
-        </div>
-        ${renderRevisionExample(attempt)}
-        <div class="graded-time">
-            Graded at: ${attempt.gradedAt?.toLocaleString() || 'Unknown'}
-        </div>
-    `;
-}
-
 /**
  * Get score indicator for a scenario based on latest attempt
  */
@@ -544,7 +537,7 @@ function getScoreIndicator(scenarioId: string): string {
   const latestGraded = attempts.find(a => a.status === 'graded');
   if (!latestGraded) {
     // Has attempts but none graded — show pending indicator
-    const pending = attempts.find(a => a.status === 'pending');
+    const pending = attempts.find(a => a.status === 'pending' || a.status === 'grading');
     if (pending) return '<span class="score-indicator pending" title="In progress">⏳</span>';
     return '';
   }
@@ -752,7 +745,7 @@ function renderRevisionExample(attempt: Attempt): string {
 
 
 /** Active attempt drawer content (after Cloud Function returns) */
-function renderDrawerActive(scenario: ScenarioMetadata): string {
+function renderDrawerActive(scenario: ScenarioMetadata, isGrading: boolean): string {
   return `
     <div class="drawer-content-loaded">
       <div class="task-section">
@@ -776,7 +769,9 @@ function renderDrawerActive(scenario: ScenarioMetadata): string {
       </div>
       
       <div class="status-section">
-        <p class="pending-status">🤗 We are waiting for your email! Compose your best email and send it to pathwayemailbot@gmail.com 💛</p>
+        ${isGrading
+      ? '<p class="pending-status grading-status">📨 We received your email and are grading it now. Your results will appear here shortly.</p>'
+      : '<p class="pending-status">🤗 We are waiting for your email! Compose your best email and send it to pathwayemailbot@gmail.com 💛</p>'}
       </div>
     </div>
   `;
@@ -795,7 +790,13 @@ function renderDrawerPreview(scenario: ScenarioMetadata): string {
       ? `<a href="#" class="prev-attempts-link" data-scenario-id="${scenario.id}">(View ${gradedCount - 1} previous)</a>`
       : '';
 
+    // The attempt that was active in this session has just been graded
+    const justGradedHtml = latestGraded.id === acceptedAttemptId
+      ? '<div class="status-section"><p class="success-status">✅ Your email has been graded!</p></div>'
+      : '';
+
     gradingHtml = `
+      ${justGradedHtml}
       <div class="grading-results">
         <div class="grading-header">
           <h4>📊 Latest Result</h4>
@@ -835,7 +836,7 @@ function renderDrawerPreview(scenario: ScenarioMetadata): string {
   `;
 }
 
-function renderScenarioCard(scenario: ScenarioMetadata, isExpanded: boolean, isActive: boolean): string {
+function renderScenarioCard(scenario: ScenarioMetadata, isExpanded: boolean, isActive: boolean, isGrading = false): string {
   const scoreIndicator = getScoreIndicator(scenario.id);
   const interactionBadge = scenario.interaction_type === 'initiate'
     ? '<span class="interaction-badge badge-initiate" title="You compose and send the first email">📤 You Send</span>'
@@ -863,7 +864,7 @@ function renderScenarioCard(scenario: ScenarioMetadata, isExpanded: boolean, isA
   let drawerHtml = '';
   if (isExpanded) {
     if (isActive) {
-      drawerHtml = renderDrawerActive(scenario);
+      drawerHtml = renderDrawerActive(scenario, isGrading);
     } else {
       drawerHtml = renderDrawerPreview(scenario);
     }

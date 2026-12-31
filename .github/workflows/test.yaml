@@ -1,0 +1,77 @@
+name: Tests
+
+# Runs on every pull request. Needs no secrets (pull requests from forks get
+# none) and does not touch production: unit tests are fully mocked, the portal
+# is only built, and the Firestore rules run in the local emulator.
+# The suites that need live services (tests/local, tests/integration,
+# tests/browser) stay in the deploy workflows.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  service-unit:
+    name: Service unit tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 is what the deploy workflow tests with; 3.14 is what the
+        # deployed service runs on.
+        python-version: ['3.11', '3.14']
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+          cache-dependency-path: |
+            service/requirements.txt
+            tests/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          pip install -r service/requirements.txt
+          pip install -r tests/requirements.txt
+
+      - name: Run unit tests
+        run: python -m pytest tests/unit/ -v
+
+  portal:
+    name: Portal tests and build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: portal/package-lock.json
+
+      - name: Install dependencies
+        run: cd portal && npm ci
+
+      - name: Run unit tests
+        run: cd portal && npm test
+
+      # "prebuild" copies the scenario and rubric files from service/.
+      - name: Build
+        run: cd portal && npm run build
+
+  rules:
+    name: Firestore rules
+    uses: ./.github/workflows/rules-tests.yaml

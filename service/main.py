@@ -242,7 +242,9 @@ def process_email():
                 return "OK"
 
             try:
-                from firestore_client import get_last_history_id, update_last_history_id
+                from firestore_client import (
+                    get_last_history_id, update_last_history_id, advance_last_history_id,
+                )
 
                 # Use stored cursor (not notification's historyId) to catch ALL new messages
                 stored_id = get_last_history_id()
@@ -264,41 +266,36 @@ def process_email():
                     update_last_history_id(history_id)
                     return "OK"
 
-                # Advance cursor before processing (safe: attempt claim prevents double work)
                 new_history_id = new_history_id or history_id
-                update_last_history_id(new_history_id)
+
+                # Process first, advance the cursor after. If this instance
+                # dies part-way the cursor has not moved, so the next
+                # notification (or Pub/Sub's redelivery of this one) replays
+                # the batch. Replaying is harmless: mail_log remembers which
+                # messages are finished and they are skipped.
+                msg_count, retry = process_history_batch(service, changes)
+
+                if retry:
+                    # Not a 2xx, so Pub/Sub delivers this notification again.
+                    logger.warning(
+                        f"Batch not finished ({retry}); history cursor stays at "
+                        f"{effective_id} so the batch is replayed"
+                    )
+                    return ("Retry later", 429 if retry == 'busy' else 503)
+
+                advance_last_history_id(new_history_id)
                 logger.info(f"Advanced history cursor to {new_history_id}")
 
-                if not changes:
-                    logger.info("No new INBOX messages since last sync")
-                    return "OK"
-
-                # Process each new message
-                msg_count = 0
-                for change in changes:
-                    for record in change.get('messagesAdded', []):
-                        message_id = record.get('message', {}).get('id')
-                        if message_id:
-                            logger.info(f"Processing added message ID: {message_id}")
-                            # One unreadable message (deleted, moved) must not
-                            # drop the rest of the batch: the cursor has moved on.
-                            try:
-                                msg = service.users().messages().get(
-                                    userId='me', id=message_id, format='full'
-                                ).execute()
-                            except Exception as e:
-                                logger.warning(f"Could not fetch message {message_id}: {e}")
-                                continue
-                            process_single_message(service, msg)
-                            msg_count += 1
-
                 if msg_count == 0:
-                    logger.info("History changes found but no messagesAdded events")
+                    logger.info("No new INBOX messages to process since last sync")
                 else:
                     logger.info(f"Processed {msg_count} message(s)")
 
             except Exception as e:
+                # The cursor has not moved. Ask Pub/Sub to deliver again
+                # rather than wait for the next email to trigger a replay.
                 logger.error(f"Error processing email history: {e}", exc_info=True)
+                return ("Retry later", 503)
 
         except json.JSONDecodeError:
             logger.error("Failed to decode JSON from Pub/Sub message")
@@ -306,6 +303,82 @@ def process_email():
         logger.warning("No data in Pub/Sub message")
 
     return "OK"
+
+
+def process_history_batch(service, changes):
+    """Process every message added in a batch of Gmail history records.
+
+    Returns (processed_count, retry). retry is None when the history cursor
+    may move past this batch, 'busy' when another request is still working on
+    one of the messages, or 'failed' when a message failed in a way worth
+    another try.
+
+    firestore_client.begin_mail_processing is the guard that makes a replay
+    safe: a message with a final outcome is skipped, a message in progress
+    elsewhere is left alone, and a message that keeps failing is given up on
+    after a fixed number of tries so it cannot hold the cursor back for good.
+    """
+    from firestore_client import (
+        begin_mail_processing, record_mail_outcome, RETRYABLE_MAIL_OUTCOMES,
+    )
+
+    msg_count = 0
+    retry = None
+    seen = set()
+    for change in changes:
+        for record in change.get('messagesAdded', []):
+            message_id = record.get('message', {}).get('id')
+            if not message_id or message_id in seen:
+                continue
+            seen.add(message_id)
+
+            try:
+                state = begin_mail_processing(message_id)
+            except Exception as e:
+                # Without the guard a replay could answer the same email
+                # twice, so do not process; try the whole batch again later.
+                logger.error(f"Could not check mail log for {message_id}: {e}")
+                retry = 'failed'
+                continue
+
+            if state == 'done':
+                logger.info(f"Message {message_id} already handled; skipping")
+                continue
+            if state == 'gave_up':
+                logger.error(f"Message {message_id} failed too many times; giving up on it")
+                continue
+            if state == 'busy':
+                logger.info(f"Message {message_id} is being processed by another request")
+                retry = retry or 'busy'
+                continue
+
+            logger.info(f"Processing added message ID: {message_id}")
+            # One unreadable message (deleted, moved) must not drop the rest
+            # of the batch.
+            try:
+                msg = service.users().messages().get(
+                    userId='me', id=message_id, format='full'
+                ).execute()
+            except Exception as e:
+                gone = getattr(getattr(e, 'resp', None), 'status', None) == 404
+                logger.warning(f"Could not fetch message {message_id}: {e}")
+                try:
+                    record_mail_outcome(
+                        message_id, '', 'message_gone' if gone else 'fetch_failed',
+                        error=type(e).__name__,
+                    )
+                except Exception as log_error:
+                    logger.warning(f"Could not write mail log: {log_error}")
+                if not gone:
+                    retry = 'failed'
+                continue
+
+            outcome = process_single_message(service, msg)
+            msg_count += 1
+            if isinstance(outcome, str) and outcome in RETRYABLE_MAIL_OUTCOMES:
+                retry = 'failed'
+
+    return msg_count, retry
 
 
 def fetch_history(service, start_history_id):
@@ -331,7 +404,17 @@ def fetch_history(service, start_history_id):
 
 @log_function
 def process_single_message(service, msg):
-    """Parse email content and grade it."""
+    """Parse email content and grade it.
+
+    Returns the outcome written to mail_log (for example 'graded',
+    'no_matching_attempt', 'grading_failed').
+    """
+    result = {'outcome': 'error'}
+    _process_single_message(service, msg, result)
+    return result['outcome']
+
+
+def _process_single_message(service, msg, result):
     sender = 'Unknown'
     sender_email = None
     claimed_attempt_id = None
@@ -384,7 +467,9 @@ def process_single_message(service, msg):
         logger.info(f"Found active scenario: {scenario_id} (attempt: {attempt_id})")
 
         # --- Idempotency: atomically claim attempt (pending → grading) ---
-        if not claim_attempt_for_grading(sender_email, attempt_id):
+        # The message id goes with the claim so a retry of this same email
+        # can take its own claim back.
+        if not claim_attempt_for_grading(sender_email, attempt_id, claimed_by=msg.get('id')):
             logger.info(f"Attempt {attempt_id} already claimed/graded — skipping")
             outcome = 'already_claimed'
             return
@@ -486,6 +571,7 @@ def process_single_message(service, msg):
         logger.error(f"process_single_message FAILED for {sender}: {e}", exc_info=True)
         details['error'] = f"{type(e).__name__}: {e}"[:300]
     finally:
+        result['outcome'] = outcome
         try:
             from firestore_client import record_mail_outcome
             if msg.get('id'):
@@ -497,7 +583,7 @@ def process_single_message(service, msg):
         # graded, instead of leaving it stuck in "grading" for good.
         if claimed_attempt_id:
             try:
-                release_attempt_claim(sender_email, claimed_attempt_id)
+                release_attempt_claim(sender_email, claimed_attempt_id, claimed_by=msg.get('id'))
                 logger.warning(f"Released ungraded attempt {claimed_attempt_id} back to pending")
             except Exception as e:
                 logger.error(f"Could not release attempt {claimed_attempt_id}: {e}", exc_info=True)
@@ -691,6 +777,86 @@ def _check_rate_limit(email: str, client_ip: str) -> str | None:
     return None  # OK
 
 
+# ---------- Rate limits shared by every instance (Firestore) ----------
+# The in-memory checks above only see one instance. These counters live in
+# Firestore, so they hold however many instances are running. Sized for a
+# cohort of about 150 students signing in within the same hour, many of them
+# from one shared address (a classroom or lab), while keeping sign-in emails
+# well inside Gmail's 500 messages a day.
+_MINUTE, _HOUR, _DAY = 60, 3600, 86400
+
+_MAGIC_EMAIL_PER_MINUTE = 1     # same as the in-memory cooldown
+_MAGIC_EMAIL_PER_HOUR = 5
+_MAGIC_IP_PER_MINUTE = 20
+_MAGIC_IP_PER_HOUR = 200
+_MAGIC_GLOBAL_PER_HOUR = 250
+_MAGIC_GLOBAL_PER_DAY = 400
+
+_FEEDBACK_IP_PER_10_MIN = 10
+_FEEDBACK_IP_PER_HOUR = 40
+_FEEDBACK_GLOBAL_PER_HOUR = 60
+_FEEDBACK_GLOBAL_PER_DAY = 200
+
+_BUSY_MESSAGE = "Too many requests. Please wait a moment and try again."
+
+
+def _shared_rate_limit(limits) -> tuple[str, int] | None:
+    """Count this request against the shared limits.
+
+    Returns (limit_name, seconds_to_wait) when a limit is reached, else None.
+    If the limiter itself fails the request is let through: a Firestore
+    problem must not lock every student out of signing in.
+    """
+    try:
+        from firestore_client import check_rate_limits
+        return check_rate_limits(limits)
+    except Exception as e:
+        logger.error(f"Shared rate limiter failed; allowing the request: {e}")
+        return None
+
+
+def _check_magic_link_shared_limit(email: str, client_ip: str) -> str | None:
+    """Return an error message if a cross-instance limit is reached, None if OK."""
+    hit = _shared_rate_limit([
+        ('magic_email_minute', email, _MAGIC_EMAIL_PER_MINUTE, _MINUTE),
+        ('magic_email_hour', email, _MAGIC_EMAIL_PER_HOUR, _HOUR),
+        ('magic_ip', client_ip, _MAGIC_IP_PER_MINUTE, _MINUTE),
+        ('magic_ip', client_ip, _MAGIC_IP_PER_HOUR, _HOUR),
+        ('magic_global', 'all', _MAGIC_GLOBAL_PER_HOUR, _HOUR),
+        ('magic_global', 'all', _MAGIC_GLOBAL_PER_DAY, _DAY),
+    ])
+    if not hit:
+        return None
+    name, wait_secs = hit
+    if name == 'magic_email_minute':
+        return (
+            "A sign-in link was sent to this address less than a minute ago. "
+            "It can take a minute to arrive, so please check your inbox and spam folder. "
+            f"You can ask for another link in {wait_secs}s."
+        )
+    if name == 'magic_email_hour':
+        return (
+            "Several sign-in links were sent to this address in the last hour. "
+            "Please check your inbox and spam folder and use the newest one, or try again later."
+        )
+    if name == 'magic_global':
+        return "Sign-in is very busy right now. Please try again in a few minutes."
+    return _BUSY_MESSAGE
+
+
+def _check_feedback_shared_limit(client_ip: str) -> str | None:
+    """Return an error message if a cross-instance feedback limit is reached."""
+    hit = _shared_rate_limit([
+        ('feedback_ip', client_ip, _FEEDBACK_IP_PER_10_MIN, 10 * _MINUTE),
+        ('feedback_ip', client_ip, _FEEDBACK_IP_PER_HOUR, _HOUR),
+        ('feedback_global', 'all', _FEEDBACK_GLOBAL_PER_HOUR, _HOUR),
+        ('feedback_global', 'all', _FEEDBACK_GLOBAL_PER_DAY, _DAY),
+    ])
+    if not hit:
+        return None
+    return "Feedback is not available right now. Please try again later."
+
+
 @app.route('/send_magic_link', methods=['POST', 'OPTIONS'])
 @log_function
 def send_magic_link():
@@ -706,6 +872,8 @@ def send_magic_link():
       - Email format validation
       - Per-email rate limit (1 per 60s)
       - Per-IP rate limit (5 RPS)
+      - Limits shared by all instances, counted in Firestore: per email,
+        per IP, and a global hourly and daily cap
       - Firebase magic links are one-time-use tokens
       - Gmail API has built-in daily sending limits
 
@@ -755,7 +923,10 @@ def send_magic_link():
         logger.info(f"Magic link request: email={email} ip={client_ip}")
 
         # Rate limiting
-        rate_error = _check_rate_limit(email, client_ip)
+        rate_error = (
+            _check_rate_limit(email, client_ip)
+            or _check_magic_link_shared_limit(email, client_ip)
+        )
         if rate_error:
             logger.warning(f"Rate limited: email={email} ip={client_ip} reason={rate_error}")
             return {'error': rate_error}, 429, cors_headers
@@ -884,7 +1055,8 @@ def submit_feedback():
     """HTTP Cloud Function to receive user feedback and email it to the bot inbox.
 
     Unauthenticated — anyone can submit feedback (login page users too).
-    Rate-limited to 1 submit per 5 seconds per email or IP.
+    Rate-limited to 1 submit per 5 seconds per email or IP on each instance,
+    plus per-IP and global caps shared by all instances (Firestore).
 
     Request body:
     {
@@ -934,7 +1106,10 @@ def submit_feedback():
         # Rate limit — key on email if provided, otherwise on IP
         client_ip = _get_client_ip(request)
         rate_key = email if email else client_ip
-        rate_error = _check_feedback_rate_limit(rate_key)
+        rate_error = (
+            _check_feedback_rate_limit(rate_key)
+            or _check_feedback_shared_limit(client_ip)
+        )
         if rate_error:
             logger.warning(f"Feedback rate limited: key={rate_key} ip={client_ip}")
             return {'error': rate_error}, 429, cors_headers

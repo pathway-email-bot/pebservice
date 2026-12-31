@@ -31,6 +31,11 @@ def verify_token(request: Request) -> str | None:
     try:
         id_token = auth_header[7:]  # Remove 'Bearer ' prefix
         decoded = firebase_auth.verify_id_token(id_token)
+        # Sign-in is by emailed link, which proves the address. A token
+        # without that proof is not accepted.
+        if not decoded.get("email_verified"):
+            logger.warning("Token rejected: email not verified")
+            return None
         return decoded.get("email")
     except Exception as e:
         logger.warning(f"Token verification failed: {e}")

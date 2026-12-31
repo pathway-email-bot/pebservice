@@ -17,13 +17,25 @@ class TestVerifyToken:
         mock_request.headers.get.return_value = "Bearer valid-token"
 
         with patch("service.auth.firebase_auth") as mock_fb:
-            mock_fb.verify_id_token.return_value = {"email": "student@example.com"}
+            mock_fb.verify_id_token.return_value = {
+                "email": "student@example.com", "email_verified": True,
+            }
 
             from service.auth import verify_token
             result = verify_token(mock_request)
 
             assert result == "student@example.com"
             mock_fb.verify_id_token.assert_called_once_with("valid-token")
+
+    def test_returns_none_when_email_not_verified(self):
+        mock_request = MagicMock()
+        mock_request.headers.get.return_value = "Bearer valid-token"
+
+        with patch("service.auth.firebase_auth") as mock_fb:
+            mock_fb.verify_id_token.return_value = {"email": "student@example.com"}
+
+            from service.auth import verify_token
+            assert verify_token(mock_request) is None
 
     def test_returns_none_for_missing_header(self):
         mock_request = MagicMock()

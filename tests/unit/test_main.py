@@ -282,7 +282,7 @@ class TestProcessSingleMessageRecovery:
              patch.object(main_mod, "send_reply"), \
              patch.object(main_mod, "extract_email_body", return_value="hi"):
             main_mod.process_single_message(MagicMock(), self._msg("s@example.com"))
-        release.assert_called_once_with("s@example.com", "a1")
+        release.assert_called_once_with("s@example.com", "a1", claimed_by=None)
 
     def test_unclaimed_attempt_is_not_released(self):
         import service.main as main_mod
@@ -296,44 +296,331 @@ class TestProcessSingleMessageRecovery:
 
 
 class TestProcessEmailBatch:
-    """process_email: a stale cursor resets, and one bad message is skipped."""
+    """process_email: the cursor moves only after the batch is processed."""
 
     @staticmethod
-    def _call(service):
+    def _call(service, states=None, outcomes=None, begin_error=None):
+        """Run process_email with Gmail and Firestore faked.
+
+        states: message id -> begin_mail_processing answer (default 'process').
+        outcomes: message id -> process_single_message outcome (default 'graded').
+        """
         import base64, json
         import service.main as main_mod
         import firestore_client
+        states, outcomes = states or {}, outcomes or {}
+
+        def begin(message_id):
+            if begin_error:
+                raise begin_error
+            return states.get(message_id, "process")
+
         data = base64.b64encode(json.dumps(
             {"emailAddress": "bot@example.com", "historyId": "900"}).encode()).decode()
+        mocks = MagicMock()
         with main_mod.app.test_request_context(
                 "/process_email", method="POST", json={"message": {"data": data}}), \
              patch.dict("os.environ", {"K_SERVICE": ""}), \
              patch.object(main_mod, "get_gmail_service", return_value=service), \
              patch.object(firestore_client, "get_last_history_id", return_value="100"), \
-             patch.object(firestore_client, "update_last_history_id") as update, \
-             patch.object(main_mod, "process_single_message") as single:
-            result = main_mod.process_email()
-        return result, update, single
+             patch.object(firestore_client, "update_last_history_id", mocks.reset), \
+             patch.object(firestore_client, "advance_last_history_id", mocks.advance), \
+             patch.object(firestore_client, "begin_mail_processing", side_effect=begin), \
+             patch.object(firestore_client, "record_mail_outcome", mocks.record), \
+             patch.object(main_mod, "process_single_message",
+                          side_effect=lambda svc, msg: outcomes.get(msg["id"], "graded")) as single:
+            mocks.single = single
+            mocks.result = main_mod.process_email()
+        return mocks
+
+    @staticmethod
+    def _service(*message_ids):
+        """Gmail fake whose history holds these message ids."""
+        service = MagicMock()
+        service.users().history().list().execute.return_value = {
+            "historyId": "950",
+            "history": [{"messagesAdded": [{"message": {"id": m}} for m in message_ids]}],
+        }
+        service.users().messages().get().execute.side_effect = [{"id": m} for m in message_ids]
+        return service
+
+    @staticmethod
+    def _processed(mocks):
+        return [c[0][1]["id"] for c in mocks.single.call_args_list]
 
     def test_stale_cursor_resets_to_notification(self):
         service = MagicMock()
         service.users().history().list().execute.side_effect = _Http404()
-        result, update, single = self._call(service)
-        assert result == "OK"
-        update.assert_called_once_with("900")
-        single.assert_not_called()
+        mocks = self._call(service)
+        assert mocks.result == "OK"
+        mocks.reset.assert_called_once_with("900")
+        mocks.advance.assert_not_called()
+        mocks.single.assert_not_called()
 
     def test_unreadable_message_does_not_drop_the_rest(self):
+        service = self._service("m1", "m2")
+        service.users().messages().get().execute.side_effect = [_Http404(), {"id": "m2"}]
+        mocks = self._call(service)
+        assert mocks.result == "OK"
+        mocks.advance.assert_called_once_with("950")
+        assert self._processed(mocks) == ["m2"]
+        # A deleted message gets a final outcome, so it is not retried.
+        assert mocks.record.call_args[0][:3] == ("m1", "", "message_gone")
+
+    def test_cursor_advances_only_after_processing(self):
+        import service.main as main_mod
+        order = []
+        service = self._service("m1")
+        import firestore_client
+        import base64, json
+        data = base64.b64encode(json.dumps({"historyId": "900"}).encode()).decode()
+        with main_mod.app.test_request_context(
+                "/process_email", method="POST", json={"message": {"data": data}}), \
+             patch.dict("os.environ", {"K_SERVICE": ""}), \
+             patch.object(main_mod, "get_gmail_service", return_value=service), \
+             patch.object(firestore_client, "get_last_history_id", return_value="100"), \
+             patch.object(firestore_client, "begin_mail_processing", return_value="process"), \
+             patch.object(firestore_client, "advance_last_history_id",
+                          side_effect=lambda h: order.append("advance")), \
+             patch.object(main_mod, "process_single_message",
+                          side_effect=lambda s, m: order.append("process") or "graded"):
+            assert main_mod.process_email() == "OK"
+        assert order == ["process", "advance"]
+
+    def test_empty_history_still_advances(self):
+        service = MagicMock()
+        service.users().history().list().execute.return_value = {"historyId": "950"}
+        mocks = self._call(service)
+        assert mocks.result == "OK"
+        mocks.advance.assert_called_once_with("950")
+
+    @pytest.mark.parametrize("outcome", ["grading_failed", "error"])
+    def test_retryable_failure_keeps_cursor_and_asks_for_redelivery(self, outcome):
+        mocks = self._call(self._service("m1", "m2"), outcomes={"m1": outcome})
+        assert mocks.result == ("Retry later", 503)
+        mocks.advance.assert_not_called()
+        # The rest of the batch is still processed.
+        assert self._processed(mocks) == ["m1", "m2"]
+
+    @pytest.mark.parametrize("outcome", [
+        "graded", "graded_reply_failed", "no_matching_attempt",
+        "skipped_automated", "already_claimed",
+    ])
+    def test_final_outcomes_let_the_cursor_advance(self, outcome):
+        mocks = self._call(self._service("m1"), outcomes={"m1": outcome})
+        assert mocks.result == "OK"
+        mocks.advance.assert_called_once_with("950")
+
+    def test_finished_message_is_not_processed_again(self):
+        service = self._service("m1", "m2")
+        service.users().messages().get().execute.side_effect = [{"id": "m2"}]
+        mocks = self._call(service, states={"m1": "done"})
+        assert self._processed(mocks) == ["m2"]
+        mocks.advance.assert_called_once_with("950")
+
+    def test_message_that_keeps_failing_does_not_block_the_cursor(self):
+        service = self._service("m1")
+        mocks = self._call(service, states={"m1": "gave_up"})
+        assert mocks.result == "OK"
+        mocks.single.assert_not_called()
+        mocks.advance.assert_called_once_with("950")
+
+    def test_message_in_progress_elsewhere_is_left_alone(self):
+        service = self._service("m1", "m2")
+        service.users().messages().get().execute.side_effect = [{"id": "m2"}]
+        mocks = self._call(service, states={"m1": "busy"})
+        assert mocks.result == ("Retry later", 429)
+        assert self._processed(mocks) == ["m2"]
+        mocks.advance.assert_not_called()
+
+    def test_no_processing_when_the_guard_cannot_be_read(self):
+        mocks = self._call(self._service("m1"), begin_error=RuntimeError("db down"))
+        assert mocks.result == ("Retry later", 503)
+        mocks.single.assert_not_called()
+        mocks.advance.assert_not_called()
+
+    def test_temporary_fetch_failure_is_retried(self):
+        service = self._service("m1")
+        service.users().messages().get().execute.side_effect = [RuntimeError("timeout")]
+        mocks = self._call(service)
+        assert mocks.result == ("Retry later", 503)
+        assert mocks.record.call_args[0][2] == "fetch_failed"
+        mocks.advance.assert_not_called()
+
+    def test_same_message_listed_twice_is_processed_once(self):
         service = MagicMock()
         service.users().history().list().execute.return_value = {
             "historyId": "950",
-            "history": [{"messagesAdded": [{"message": {"id": "m1"}}, {"message": {"id": "m2"}}]}],
+            "history": [{"messagesAdded": [{"message": {"id": "m1"}}]},
+                        {"messagesAdded": [{"message": {"id": "m1"}}]}],
         }
-        service.users().messages().get().execute.side_effect = [_Http404(), {"id": "m2"}]
-        result, update, single = self._call(service)
-        update.assert_called_once_with("950")
-        assert single.call_count == 1
-        assert single.call_args[0][1] == {"id": "m2"}
+        service.users().messages().get().execute.side_effect = [{"id": "m1"}]
+        mocks = self._call(service)
+        assert self._processed(mocks) == ["m1"]
+
+    def test_history_error_asks_for_redelivery_without_moving_cursor(self):
+        service = MagicMock()
+        service.users().history().list().execute.side_effect = RuntimeError("backend error")
+        mocks = self._call(service)
+        assert mocks.result == ("Retry later", 503)
+        mocks.advance.assert_not_called()
+        mocks.reset.assert_not_called()
+
+
+class TestProcessSingleMessageOutcome:
+    """process_single_message reports the outcome and tags the claim."""
+
+    @staticmethod
+    def _msg():
+        return {
+            "id": "m1", "threadId": "t1",
+            "payload": {"headers": [
+                {"name": "From", "value": "s@example.com"},
+                {"name": "Subject", "value": "hello"},
+            ]},
+        }
+
+    def test_returns_final_outcome(self):
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=None), \
+             patch.object(firestore_client, "record_mail_outcome"), \
+             patch.object(main_mod, "send_reply"), \
+             patch.object(main_mod, "extract_email_body", return_value="hi"):
+            assert main_mod.process_single_message(MagicMock(), self._msg()) == "no_matching_attempt"
+
+    def test_returns_retryable_outcome_and_claims_with_message_id(self):
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=("s1", "a1")), \
+             patch.object(firestore_client, "claim_attempt_for_grading", return_value=True) as claim, \
+             patch.object(firestore_client, "release_attempt_claim") as release, \
+             patch.object(firestore_client, "record_mail_outcome"), \
+             patch.object(main_mod, "load_scenario"), patch.object(main_mod, "load_rubric"), \
+             patch.object(main_mod, "get_openai_api_key", return_value="k"), \
+             patch.object(main_mod, "EmailAgent", side_effect=RuntimeError("model down")), \
+             patch.object(main_mod, "extract_email_body", return_value="hi"):
+            outcome = main_mod.process_single_message(MagicMock(), self._msg())
+        assert outcome == "grading_failed"
+        claim.assert_called_once_with("s@example.com", "a1", claimed_by="m1")
+        release.assert_called_once_with("s@example.com", "a1", claimed_by="m1")
+
+    def test_outcome_is_returned_even_if_the_mail_log_write_fails(self):
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=None), \
+             patch.object(firestore_client, "record_mail_outcome", side_effect=RuntimeError("db down")), \
+             patch.object(main_mod, "send_reply"), \
+             patch.object(main_mod, "extract_email_body", return_value="hi"):
+            assert main_mod.process_single_message(MagicMock(), self._msg()) == "no_matching_attempt"
+
+
+class TestSharedRateLimits:
+    """Cross-instance limits on the two unauthenticated endpoints."""
+
+    def setup_method(self):
+        import service.main as main_mod
+        main_mod._feedback_last_sent.clear()
+        main_mod._email_last_sent.clear()
+        main_mod._ip_request_log.clear()
+
+    @staticmethod
+    def _magic(check, email="s@example.com"):
+        import service.main as main_mod
+        import firestore_client
+        with main_mod.app.test_request_context(
+                "/send_magic_link", method="POST", json={"email": email},
+                headers={"X-Forwarded-For": "203.0.113.7"}), \
+             patch.object(firestore_client, "check_rate_limits", check), \
+             patch("firebase_admin.auth.generate_sign_in_with_email_link",
+                   return_value="https://example.com/link"), \
+             patch.object(main_mod, "get_gmail_service", return_value=MagicMock()), \
+             patch.object(main_mod, "rate_limited_send") as send:
+            body, status, _ = main_mod.send_magic_link()
+        return body, status, send
+
+    @staticmethod
+    def _feedback(check, email=""):
+        import service.main as main_mod
+        import firestore_client
+        with main_mod.app.test_request_context(
+                "/submit_feedback", method="POST",
+                json={"message": "hello", "stars": 5, "page": "p", "email": email},
+                headers={"X-Forwarded-For": "203.0.113.7"}), \
+             patch.object(firestore_client, "check_rate_limits", check), \
+             patch.object(main_mod, "get_gmail_service", return_value=MagicMock()), \
+             patch.object(main_mod, "rate_limited_send") as send:
+            body, status, _ = main_mod.submit_feedback()
+        return body, status, send
+
+    def test_magic_link_counts_email_ip_and_global(self):
+        check = MagicMock(return_value=None)
+        body, status, send = self._magic(check)
+        assert status == 200 and body == {"success": True}
+        send.assert_called_once()
+        limits = check.call_args[0][0]
+        keys = {(name, key) for name, key, _max, _window in limits}
+        assert ("magic_email_minute", "s@example.com") in keys
+        assert ("magic_email_hour", "s@example.com") in keys
+        assert ("magic_ip", "203.0.113.7") in keys
+        assert ("magic_global", "all") in keys
+        # A global hourly cap is part of the safety net.
+        assert any(n == "magic_global" and w == 3600 for n, _k, _m, w in limits)
+
+    def test_limits_fit_a_cohort_and_the_gmail_daily_quota(self):
+        import service.main as main_mod
+        assert main_mod._MAGIC_IP_PER_HOUR >= 150       # a class behind one address
+        assert main_mod._MAGIC_GLOBAL_PER_HOUR >= 150
+        assert main_mod._MAGIC_GLOBAL_PER_DAY < 500     # Gmail sends per day
+
+    @pytest.mark.parametrize("hit,expected", [
+        (("magic_email_minute", 42), "another link in 42s"),
+        (("magic_email_hour", 1800), "last hour"),
+        (("magic_ip", 30), "Too many requests"),
+        (("magic_global", 900), "busy"),
+    ])
+    def test_magic_link_blocked_with_plain_message(self, hit, expected):
+        body, status, send = self._magic(MagicMock(return_value=hit))
+        assert status == 429
+        assert expected in body["error"]
+        for internal in ("magic_", "Firestore", "rate_limits", "203.0.113.7"):
+            assert internal not in body["error"]
+        send.assert_not_called()
+
+    def test_magic_link_fails_open_when_limiter_breaks(self):
+        body, status, send = self._magic(MagicMock(side_effect=RuntimeError("db down")))
+        assert status == 200
+        send.assert_called_once()
+
+    def test_in_memory_block_does_not_spend_shared_counters(self):
+        check = MagicMock(return_value=None)
+        self._magic(check)
+        body, status, _ = self._magic(check)   # same address, same instance, within 60s
+        assert status == 429
+        assert check.call_count == 1
+
+    def test_feedback_counts_ip_and_global_not_the_typed_email(self):
+        check = MagicMock(return_value=None)
+        body, status, send = self._feedback(check, email="someone@example.com")
+        assert status == 200
+        send.assert_called_once()
+        limits = check.call_args[0][0]
+        keys = {(name, key) for name, key, _max, _window in limits}
+        assert ("feedback_ip", "203.0.113.7") in keys
+        assert ("feedback_global", "all") in keys
+        assert all(key != "someone@example.com" for _n, key in keys)
+        assert any(n == "feedback_global" and w == 3600 for n, _k, _m, w in limits)
+
+    def test_feedback_blocked_with_plain_message(self):
+        body, status, send = self._feedback(MagicMock(return_value=("feedback_global", 600)))
+        assert status == 429
+        assert "feedback_" not in body["error"] and "try again later" in body["error"].lower()
+        send.assert_not_called()
+
+    def test_feedback_fails_open_when_limiter_breaks(self):
+        body, status, send = self._feedback(MagicMock(side_effect=RuntimeError("db down")))
+        assert status == 200
+        send.assert_called_once()
 
 
 class TestFeedbackEmailEscaping:

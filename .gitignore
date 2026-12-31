@@ -34,3 +34,9 @@ tests/browser/output/
 
 # Scratch files (agent-generated temp output)
 tmp_*
+
+# Firebase emulator logs (tests/rules)
+*-debug.log
+
+# Python tool caches
+.pytest_cache/

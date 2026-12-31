@@ -55,9 +55,9 @@ parameterized today:
       recipient); `gmail_client.py:136` (reply From), `:262` (watch topic);
       `auth.py:18` (Pub/Sub signer SA); `firestore_client.py:20` (database name).
 - [ ] **Parameterize the Firebase web config** — `portal/src/firebase-config.ts:7-14`.
-- [ ] **Write the missing provisioning scripts.** `readme.md:209` references
-      `scripts/sync_secrets.py` and `service_notes.md:181` references
-      `setup_infra.ps1`; neither exists. Staging is the reason to write them.
+- [ ] **Write the missing provisioning scripts.** There is no secrets-sync or
+      infrastructure script (the docs used to name `scripts/sync_secrets.py` and
+      `setup_infra.ps1`; neither existed). Staging is the reason to write them.
 - [ ] **Commit the Firestore composite index.** There is no `firestore.indexes.json`,
       but `portal/src/firestore-service.ts:141-146` queries
       `status == 'pending' + orderBy(startedAt desc)`, which requires a composite
@@ -83,13 +83,21 @@ Secret Manager.
 
 ## Cleanup 🧹
 
-- [ ] **Stale docs** — `readme.md:118-122` and `:209-210` describe an `App.tsx` and
-      `components/` directory that do not exist (the portal is vanilla TS, not React).
+- [x] **Stale docs** — readme and `service_notes.md` no longer describe a React portal
+      or scripts that do not exist.
 - [ ] **Stale comment** — `service/main.py:9` still says `--trigger-topic=gmail-notifications`;
       wrong name, and a pre-Cloud-Run leftover.
 - [ ] **Stale test fixture** — `tests/unit/email_agent/test_email_agent.py:53` mocks
       `model_name: "gpt-4o"`. Harmless (not asserted on) but misleading now.
-- [ ] **`scripts/get_token.py:87`** uses `2>nul` (cmd.exe syntax) — Windows-only.
+- [x] **`scripts/get_token.py`** no longer uses `2>nul` (cmd.exe syntax); output is
+      already captured.
+- [ ] **Pin the Python runtime** — the deployed service runs 3.14 (chosen by the
+      buildpack) while `deploy-service.yaml` tests on 3.11. `test.yaml` runs both on
+      pull requests; pin production with `service/.python-version` and move the
+      deploy workflow to the same version.
+- [ ] **Dead portal code** — `createAttempt`, `listenToActiveAttempt` and
+      `abandonAttempt` in `firestore-service.ts` (the rules no longer allow the
+      writes), `counter.ts`, and the Vite template SVGs.
 
 
 ## Future Considerations 🤔

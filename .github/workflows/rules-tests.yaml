@@ -1,0 +1,44 @@
+name: Firestore rules tests
+
+# Reusable: runs tests/rules against the local Firestore emulator.
+# Needs no secrets and never contacts a real Firebase project.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rules:
+    name: Firestore rules (emulator)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: tests/rules/package-lock.json
+
+      # The Firestore emulator is a Java program.
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Cache emulator download
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/firebase/emulators
+          key: firebase-emulators-${{ hashFiles('tests/rules/package-lock.json') }}
+
+      - name: Install dependencies
+        run: cd tests/rules && npm ci
+
+      - name: Run rules tests
+        run: cd tests/rules && npm test

@@ -14,7 +14,12 @@ env:
   PROJECT_ID: 'pathway-email-bot-6543'
 
 jobs:
+  # The rules are tested in the local emulator before they go live.
+  test-rules:
+    uses: ./.github/workflows/rules-tests.yaml
+
   deploy-rules:
+    needs: test-rules
     runs-on: ubuntu-latest
     permissions:
       contents: 'read'
