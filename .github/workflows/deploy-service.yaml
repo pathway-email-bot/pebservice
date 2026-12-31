@@ -1,4 +1,4 @@
-name: Deploy to Cloud Functions
+name: Test and deploy peb-service (Cloud Run)
 
 on:
   push:
@@ -55,6 +55,8 @@ jobs:
         with:
           credentials_json: '${{ secrets.GCP_DEPLOYER_KEY }}'
 
+      # OPENAI_API_KEY is pinned to a numbered secret version on purpose:
+      # rotating the key means changing the number here, which runs the tests.
       - name: Deploy peb-service to Cloud Run
         run: |
           gcloud run deploy peb-service \
@@ -64,7 +66,7 @@ jobs:
             --memory=512Mi \
             --min-instances=1 \
             --service-account=peb-runtime@pathway-email-bot-6543.iam.gserviceaccount.com \
-            --set-secrets=OPENAI_API_KEY=openai-api-key:latest,GMAIL_CLIENT_ID=gmail-client-id:latest,GMAIL_CLIENT_SECRET=gmail-client-secret:latest,GMAIL_REFRESH_TOKEN=gmail-refresh-token-bot:latest
+            --set-secrets=OPENAI_API_KEY=openai-api-key:2,GMAIL_CLIENT_ID=gmail-client-id:latest,GMAIL_CLIENT_SECRET=gmail-client-secret:latest,GMAIL_REFRESH_TOKEN=gmail-refresh-token-bot:latest
 
       - name: Auth as test runner (post-deploy)
         uses: google-github-actions/auth@v2

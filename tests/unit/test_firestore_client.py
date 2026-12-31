@@ -140,3 +140,56 @@ class TestGradingMetadataAndRelease:
 
             from service.firestore_client import release_attempt_claim
             assert release_attempt_claim("s@example.com", "a1") is expected
+
+
+class TestAttemptContextAndLookup:
+    def test_create_attempt_stores_context_and_skips_blanks(self):
+        with patch("service.firestore_client.get_firestore_client") as mock_client:
+            mock_db = MagicMock()
+            mock_client.return_value = mock_db
+            attempt_ref = (mock_db.collection.return_value.document.return_value
+                           .collection.return_value.document.return_value)
+
+            from service.firestore_client import create_attempt
+            create_attempt("s@example.com", "x", context={"clientIp": "1.2.3.4", "language": ""})
+
+            written = attempt_ref.set.call_args[0][0]
+            assert written["clientIp"] == "1.2.3.4"
+            assert "language" not in written
+            assert written["status"] == "pending"
+
+    def test_find_pending_attempt_returns_newest(self):
+        from datetime import datetime, timezone
+
+        def snap(doc_id, day):
+            s = MagicMock()
+            s.id = doc_id
+            s.to_dict.return_value = {"startedAt": datetime(2026, 11, day, tzinfo=timezone.utc)}
+            return s
+
+        with patch("service.firestore_client.get_firestore_client") as mock_client:
+            mock_db = MagicMock()
+            mock_client.return_value = mock_db
+            query = (mock_db.collection.return_value.document.return_value
+                     .collection.return_value.where.return_value.where.return_value)
+            query.stream.return_value = [snap("old", 1), snap("new", 20), snap("mid", 10)]
+
+            from service.firestore_client import find_pending_attempt
+            assert find_pending_attempt("s@example.com", "x") == "new"
+
+            query.stream.return_value = []
+            assert find_pending_attempt("s@example.com", "x") is None
+
+    def test_record_mail_outcome_drops_empty_details(self):
+        with patch("service.firestore_client.get_firestore_client") as mock_client:
+            mock_db = MagicMock()
+            mock_client.return_value = mock_db
+            doc = mock_db.collection.return_value.document.return_value
+
+            from service.firestore_client import record_mail_outcome
+            record_mail_outcome("m1", "s@example.com", "graded", scenarioId="x", error=None)
+
+            mock_db.collection.assert_called_with("mail_log")
+            written = doc.set.call_args[0][0]
+            assert written["outcome"] == "graded" and written["scenarioId"] == "x"
+            assert "error" not in written

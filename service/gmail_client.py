@@ -72,6 +72,8 @@ def get_gmail_service():
 _send_lock = threading.Lock()
 _last_send_time: float = 0.0
 _SEND_INTERVAL_SECS = 3.0
+_RETRY_STATUSES = (429, 500, 502, 503, 504)
+_RETRY_WAIT_SECS = 5.0
 
 
 def rate_limited_send(gmail_service, raw_message: str, thread_id: str | None = None) -> dict:
@@ -100,7 +102,17 @@ def rate_limited_send(gmail_service, raw_message: str, thread_id: str | None = N
         if elapsed < _SEND_INTERVAL_SECS:
             time.sleep(_SEND_INTERVAL_SECS - elapsed)
         try:
-            result = gmail_service.users().messages().send(userId="me", body=body).execute()
+            try:
+                result = gmail_service.users().messages().send(userId="me", body=body).execute()
+            except Exception as e:
+                # One retry for errors that clear on their own (per-minute
+                # rate limit, server hiccup). A daily sending limit does not
+                # clear in seconds, so anything else is raised at once.
+                if getattr(getattr(e, "resp", None), "status", None) not in _RETRY_STATUSES:
+                    raise
+                logger.warning(f"Send failed with a transient error; retrying once: {e}")
+                time.sleep(_RETRY_WAIT_SECS)
+                result = gmail_service.users().messages().send(userId="me", body=body).execute()
         finally:
             # Update even on failure — a failed API call still counts against Gmail's rate limit
             _last_send_time = time.monotonic()

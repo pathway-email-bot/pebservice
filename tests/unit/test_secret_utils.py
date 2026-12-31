@@ -88,16 +88,21 @@ class TestGetOpenaiApiKey:
         from service.secret_utils import _reset_caches
         _reset_caches()
 
-    def test_returns_key_from_secret_manager(self):
+    def test_falls_back_to_secret_manager_without_env_var(self):
         with patch("service.secret_utils.get_secret", return_value="sk-test-key"):
-            from service.secret_utils import get_openai_api_key
-            assert get_openai_api_key() == "sk-test-key"
+            with patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("OPENAI_API_KEY", None)
+                from service.secret_utils import get_openai_api_key
+                assert get_openai_api_key() == "sk-test-key"
 
-    def test_falls_back_to_env_var(self):
-        with patch("service.secret_utils.get_secret", side_effect=Exception("no SM")):
-            with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-env-key"}, clear=False):
+    def test_deployed_env_var_wins_over_secret_manager(self):
+        """The env var is the version the deploy pinned and tested."""
+        with patch("service.secret_utils.get_secret", return_value="sk-latest") as sm:
+            with patch.dict("os.environ", {"OPENAI_API_KEY": " sk-env-key\n"}, clear=False):
                 from service.secret_utils import get_openai_api_key
                 assert get_openai_api_key() == "sk-env-key"
+        sm.assert_not_called()
 
     def test_returns_none_when_both_fail(self):
         with patch("service.secret_utils.get_secret", side_effect=Exception("no SM")):

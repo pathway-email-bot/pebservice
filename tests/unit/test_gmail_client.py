@@ -372,3 +372,29 @@ class TestCheckAndClaimWatch:
             "expires_at": naive_expires,
         }
         assert check_and_claim_watch(data, now) is False
+
+
+class TestSendRetry:
+    """rate_limited_send retries once on a transient error only."""
+
+    @staticmethod
+    def _err(status):
+        e = Exception(f"http {status}")
+        e.resp = MagicMock(status=status)
+        return e
+
+    def test_transient_error_is_retried_once(self):
+        import service.gmail_client as gc
+        service = MagicMock()
+        service.users().messages().send().execute.side_effect = [self._err(429), {"id": "ok"}]
+        with patch.object(gc.time, "sleep"):
+            assert gc.rate_limited_send(service, "raw") == {"id": "ok"}
+
+    def test_other_errors_are_not_retried(self):
+        import service.gmail_client as gc
+        service = MagicMock()
+        execute = service.users().messages().send().execute
+        execute.side_effect = self._err(400)
+        with patch.object(gc.time, "sleep"), pytest.raises(Exception):
+            gc.rate_limited_send(service, "raw")
+        assert execute.call_count == 1

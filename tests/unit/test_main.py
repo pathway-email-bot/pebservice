@@ -353,3 +353,102 @@ class TestFeedbackEmailEscaping:
         html_text = html_part.get_payload(decode=True).decode("utf-8")
         assert "&lt;script&gt;x&lt;/script&gt;" in html_text
         assert "<script>x</script>" not in html_text
+
+
+class TestMatchAttempt:
+    """Which attempt an incoming email is graded against."""
+
+    def _match(self, subject, active, pending=None):
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=active), \
+             patch.object(firestore_client, "find_pending_attempt", return_value=pending) as find:
+            return main_mod.match_attempt("s@example.com", subject), find
+
+    def test_tag_is_read_from_subject(self):
+        from service.main import scenario_id_from_subject
+        assert scenario_id_from_subject("Re: [PEB:clarify_vague_task_admin] Quick task") == "clarify_vague_task_admin"
+        assert scenario_id_from_subject("Sorry I missed standup") is None
+        assert scenario_id_from_subject(None) is None
+
+    def test_untagged_email_uses_active_scenario(self):
+        result, find = self._match("Sorry I missed standup", ("missed_remote_standup", "a1"))
+        assert result == ("missed_remote_standup", "a1")
+        find.assert_not_called()
+
+    def test_tag_matching_active_scenario_uses_it(self):
+        result, find = self._match("Re: [PEB:x] Hi", ("x", "a1"))
+        assert result == ("x", "a1")
+        find.assert_not_called()
+
+    def test_tag_finds_older_pending_attempt_after_switching_scenario(self):
+        result, _ = self._match("Re: [PEB:x] Hi", ("y", "a2"), pending="a1")
+        assert result == ("x", "a1")
+
+    def test_tagged_reply_is_never_graded_against_another_scenario(self):
+        result, _ = self._match("Re: [PEB:x] Hi", ("y", "a2"), pending=None)
+        assert result is None
+
+    def test_tag_with_no_active_scenario_finds_pending(self):
+        result, _ = self._match("Re: [PEB:x] Hi", None, pending="a1")
+        assert result == ("x", "a1")
+
+
+class TestUtcOffset:
+    @pytest.mark.parametrize("header,expected", [
+        ("Fri, 27 Nov 2026 10:15:00 +0100", 60),
+        ("Fri, 27 Nov 2026 10:15:00 -0600", -360),
+        ("Fri, 27 Nov 2026 10:15:00 +0000", 0),
+        ("Fri, 27 Nov 2026 10:15:00 -0000", None),
+        ("not a date", None),
+        ("", None),
+    ])
+    def test_offsets(self, header, expected):
+        from service.main import utc_offset_minutes
+        assert utc_offset_minutes(header) == expected
+
+
+class TestMailLog:
+    @staticmethod
+    def _msg():
+        return {
+            "id": "m1", "threadId": "t1",
+            "payload": {"headers": [
+                {"name": "From", "value": "s@example.com"},
+                {"name": "Subject", "value": "hello"},
+            ]},
+        }
+
+    def test_unmatched_email_is_recorded(self):
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=None), \
+             patch.object(firestore_client, "record_mail_outcome") as record, \
+             patch.object(main_mod, "send_reply"), \
+             patch.object(main_mod, "extract_email_body", return_value="hi"):
+            main_mod.process_single_message(MagicMock(), self._msg())
+        assert record.call_args[0][:3] == ("m1", "s@example.com", "no_matching_attempt")
+
+    def test_grading_failure_is_recorded_with_error(self):
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=("s1", "a1")), \
+             patch.object(firestore_client, "claim_attempt_for_grading", return_value=True), \
+             patch.object(firestore_client, "release_attempt_claim"), \
+             patch.object(firestore_client, "record_mail_outcome") as record, \
+             patch.object(main_mod, "load_scenario", side_effect=RuntimeError("model down")), \
+             patch.object(main_mod, "extract_email_body", return_value="hi"):
+            main_mod.process_single_message(MagicMock(), self._msg())
+        assert record.call_args[0][2] == "error"
+        assert "model down" in record.call_args[1]["error"]
+        assert record.call_args[1]["attemptId"] == "a1"
+
+    def test_mail_log_failure_never_breaks_processing(self):
+        import service.main as main_mod
+        import firestore_client
+        with patch.object(firestore_client, "get_active_scenario", return_value=None), \
+             patch.object(firestore_client, "record_mail_outcome", side_effect=RuntimeError("db down")), \
+             patch.object(main_mod, "send_reply") as send, \
+             patch.object(main_mod, "extract_email_body", return_value="hi"):
+            main_mod.process_single_message(MagicMock(), self._msg())
+        send.assert_called_once()

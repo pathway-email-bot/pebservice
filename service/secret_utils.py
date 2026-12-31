@@ -74,13 +74,21 @@ def get_secret(secret_id: str) -> str:
 
 @log_function
 def get_openai_api_key() -> str | None:
-    """Return the OpenAI API key (Secret Manager → env var fallback)."""
+    """Return the OpenAI API key (deployed env var → Secret Manager fallback).
+
+    The deploy workflow binds OPENAI_API_KEY to a numbered secret version, so
+    the running service keeps the key that passed the tests. Reading
+    "versions/latest" here made a key rotation take effect at once, with no
+    deploy and no tests.
+    """
+    key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+    if key:
+        return key
     try:
         return get_secret("openai-api-key")
     except Exception as e:
         logger.error(f"Failed to fetch OpenAI API key from Secret Manager: {e}")
-        key = os.environ.get("OPENAI_API_KEY")
-        return key.strip() if key else None
+        return None
 
 
 def _reset_caches():

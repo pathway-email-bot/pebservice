@@ -27,13 +27,16 @@ def _reset_client():
     _db = None
 
 @log_function
-def create_attempt(email: str, scenario_id: str) -> str:
+def create_attempt(email: str, scenario_id: str, context: dict | None = None) -> str:
     """
     Create new attempt for a user.
     
     Args:
         email: User's email address
         scenario_id: ID of the scenario
+        context: Optional request facts stored with the attempt (client IP,
+            browser language) so region can be worked out later without
+            asking the student
         
     Returns:
         attempt_id: Generated attempt ID
@@ -43,11 +46,15 @@ def create_attempt(email: str, scenario_id: str) -> str:
     
     # Create attempt document
     attempt_ref = db.collection('users').document(email).collection('attempts').document(attempt_id)
-    attempt_ref.set({
+    attempt_data = {
         'scenarioId': scenario_id,
         'status': 'pending',
         'startedAt': firestore.SERVER_TIMESTAMP,
-    })
+    }
+    for key, value in (context or {}).items():
+        if value:
+            attempt_data[key] = value
+    attempt_ref.set(attempt_data)
     
     # Update user's active scenario
     user_ref = db.collection('users').document(email)
@@ -98,6 +105,7 @@ def update_attempt_graded(
     revision_example: str = "",
     grading_model: str = "",
     rubric_version: str = "",
+    utc_offset_minutes: int | None = None,
 ):
     """
     Mark attempt as graded with results.
@@ -131,6 +139,9 @@ def update_attempt_graded(
         update_data['gradingModel'] = grading_model
     if rubric_version:
         update_data['rubricVersion'] = rubric_version
+    # Timezone the student's mail client stamped on the email (region hint).
+    if utc_offset_minutes is not None:
+        update_data['utcOffsetMinutes'] = utc_offset_minutes
     attempt_ref.update(update_data)
     
     # Clear active scenario if this was the active one
@@ -215,3 +226,46 @@ def release_attempt_claim(email: str, attempt_id: str) -> bool:
         return False
 
     return _txn(db.transaction())
+
+
+def find_pending_attempt(email: str, scenario_id: str) -> Optional[str]:
+    """Newest pending attempt this student has for a scenario, or None.
+
+    Lets an email be matched to its scenario by the [PEB:scenario_id] subject
+    tag even after the student has started a different scenario.
+    """
+    from google.cloud.firestore_v1.base_query import FieldFilter
+
+    db = get_firestore_client()
+    query = (
+        db.collection('users').document(email).collection('attempts')
+        .where(filter=FieldFilter('scenarioId', '==', scenario_id))
+        .where(filter=FieldFilter('status', '==', 'pending'))
+    )
+    newest_id, newest_at = None, None
+    for snap in query.stream():
+        started = (snap.to_dict() or {}).get('startedAt')
+        if newest_id is None or (started and newest_at and started > newest_at) or (started and not newest_at):
+            newest_id, newest_at = snap.id, started
+    return newest_id
+
+
+# ============================================================================
+# Mail log (one small permanent record per incoming email)
+# ============================================================================
+
+
+def record_mail_outcome(message_id: str, sender: str, outcome: str, **details):
+    """Write what happened to one incoming email.
+
+    Cloud Run logs are kept 30 days; this record stays, so a later review can
+    count how many emails were graded, skipped (and why) or failed.
+    """
+    db = get_firestore_client()
+    data = {
+        'sender': sender,
+        'outcome': outcome,
+        'at': firestore.SERVER_TIMESTAMP,
+    }
+    data.update({k: v for k, v in details.items() if v not in (None, '')})
+    db.collection('mail_log').document(message_id).set(data, merge=True)

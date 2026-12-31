@@ -32,9 +32,10 @@ import base64
 import html
 import json
 import os
+import re
 import logging
 from datetime import datetime, timezone
-from email.utils import parseaddr
+from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 
 from flask import Flask, Request, request, jsonify
@@ -126,6 +127,50 @@ def is_automated_sender(sender_email, headers):
     if "multipart/report" in get_header(headers, "Content-Type", "").lower():
         return True
     return False
+
+
+_SCENARIO_TAG = re.compile(r"\[PEB:([A-Za-z0-9_\-]+)\]")
+
+
+def scenario_id_from_subject(subject):
+    """Scenario named by the [PEB:scenario_id] tag on a starter email, or None."""
+    match = _SCENARIO_TAG.search(subject or "")
+    return match.group(1) if match else None
+
+
+def utc_offset_minutes(date_header):
+    """Minutes east of UTC from an email Date header, or None if unreadable.
+
+    "-0000" means the sender's zone is unknown (RFC 5322), so it gives None.
+    """
+    try:
+        parsed = parsedate_to_datetime(date_header)
+    except (TypeError, ValueError):
+        return None
+    if parsed is None or parsed.tzinfo is None:
+        return None
+    return int(parsed.utcoffset().total_seconds() // 60)
+
+
+def match_attempt(sender_email, subject):
+    """Pick the attempt an incoming email belongs to: (scenario_id, attempt_id) or None.
+
+    A reply to a starter email carries [PEB:scenario_id] in its subject. That
+    tag wins over the "active scenario" field, so starting a second scenario
+    no longer orphans the first, and a reply about scenario A is never graded
+    against scenario B. Emails with no tag (the student writes first) use the
+    active scenario as before.
+    """
+    from firestore_client import get_active_scenario, find_pending_attempt
+
+    active = get_active_scenario(sender_email)
+    tagged = scenario_id_from_subject(subject)
+    if not tagged:
+        return active
+    if active and active[0] == tagged:
+        return active
+    attempt_id = find_pending_attempt(sender_email, tagged)
+    return (tagged, attempt_id) if attempt_id else None
 
 
 # ============================================================================
@@ -290,9 +335,11 @@ def process_single_message(service, msg):
     sender = 'Unknown'
     sender_email = None
     claimed_attempt_id = None
+    outcome = 'error'
+    details = {}
     try:
         from firestore_client import (
-            get_active_scenario, update_attempt_graded,
+            update_attempt_graded,
             claim_attempt_for_grading, release_attempt_claim,
         )
 
@@ -313,13 +360,16 @@ def process_single_message(service, msg):
         # Guard: Don't reply to self or bots to avoid loops
         if is_automated_sender(sender_email, headers):
              logger.info(f"Skipping auto-reply for likely bot/self: {sender}")
+             outcome = 'skipped_automated'
              return
 
-        # Get active scenario from Firestore
-        active_scenario = get_active_scenario(sender_email)
+        # Find the attempt this email belongs to
+        active_scenario = match_attempt(sender_email, subject)
 
         if not active_scenario:
             logger.warning(f"No active scenario found for {sender_email}")
+            outcome = 'no_matching_attempt'
+            details['taggedScenarioId'] = scenario_id_from_subject(subject)
 
             redirect_message = (
                 "Thanks for your email! To practice email scenarios, please visit the student portal "
@@ -330,11 +380,13 @@ def process_single_message(service, msg):
             return
 
         scenario_id, attempt_id = active_scenario
+        details.update(scenarioId=scenario_id, attemptId=attempt_id)
         logger.info(f"Found active scenario: {scenario_id} (attempt: {attempt_id})")
 
         # --- Idempotency: atomically claim attempt (pending → grading) ---
         if not claim_attempt_for_grading(sender_email, attempt_id):
             logger.info(f"Attempt {attempt_id} already claimed/graded — skipping")
+            outcome = 'already_claimed'
             return
         claimed_attempt_id = attempt_id
 
@@ -346,9 +398,11 @@ def process_single_message(service, msg):
         api_key = get_openai_api_key()
         if not api_key:
             logger.error("Missing OPENAI_API_KEY")
+            outcome = 'grading_failed'
             return
 
         logger.info(f"Grading email for scenario {scenario_id} from {sender_email}...")
+        outcome = 'grading_failed'  # until the result is stored
 
         agent = EmailAgent(
             model=GRADING_MODEL,
@@ -392,8 +446,10 @@ def process_single_message(service, msg):
                 revision_example=result.grading.revision_example,
                 grading_model=GRADING_MODEL,
                 rubric_version=DEFAULT_RUBRIC_PATH.stem,
+                utc_offset_minutes=utc_offset_minutes(get_header(headers, 'Date', '')),
             )
             claimed_attempt_id = None  # graded: nothing left to release
+            outcome = 'graded_reply_failed'  # until the reply is sent
             logger.info(f"Grading complete. Updated Firestore: score={result.grading.total_score}/{result.grading.max_total_score}")
 
         # Send reply
@@ -421,12 +477,20 @@ def process_single_message(service, msg):
                 )
 
             send_reply(service, msg, reply_body)
+            outcome = 'graded'
         else:
             logger.warning(f"Agent returned empty response for {sender}.")
 
     except Exception as e:
         logger.error(f"process_single_message FAILED for {sender}: {e}", exc_info=True)
+        details['error'] = f"{type(e).__name__}: {e}"[:300]
     finally:
+        try:
+            from firestore_client import record_mail_outcome
+            if msg.get('id'):
+                record_mail_outcome(msg['id'], sender_email or sender, outcome, **details)
+        except Exception as e:
+            logger.warning(f"Could not write mail log: {e}")
         # Grading did not finish (model error, missing key, empty result).
         # Put the attempt back to pending so the student's next email is
         # graded, instead of leaving it stuck in "grading" for good.
@@ -542,7 +606,10 @@ def start_scenario():
             logger.info(f"Starter email sent to {student_email} for scenario {scenario_id}")
 
         # Create Firestore attempt only after all fallible work succeeds
-        attempt_id = create_attempt(student_email, scenario_id)
+        attempt_id = create_attempt(student_email, scenario_id, context={
+            'clientIp': _get_client_ip(request),
+            'language': (request.headers.get('Accept-Language') or '')[:60],
+        })
         logger.info(f"Created attempt {attempt_id} for {student_email}")
 
         return {
@@ -611,7 +678,11 @@ def _check_rate_limit(email: str, client_ip: str) -> str | None:
         last = _email_last_sent.get(email)
         if last and (now - last) < _EMAIL_COOLDOWN_SECS:
             remaining = int(_EMAIL_COOLDOWN_SECS - (now - last))
-            return f"Please wait {remaining}s before requesting another link for this email."
+            return (
+                "A sign-in link was sent to this address less than a minute ago. "
+                "It can take a minute to arrive, so please check your inbox and spam folder. "
+                f"You can ask for another link in {remaining}s."
+            )
 
         # Both checks passed — record email send time
         _email_last_sent[email] = now
